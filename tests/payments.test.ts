@@ -114,7 +114,8 @@ test('calculates stock for products and expands repeated kit components', () => 
 
 test('decrements stock only for the first paid confirmation', async () => {
   let paid = false;
-  const decrements: number[] = [];
+  const balances: number[] = [];
+  const movements: number[] = [];
   const transaction = {
     payment: {
       updateMany: async () => {
@@ -129,9 +130,16 @@ test('decrements stock only for the first paid confirmation', async () => {
       ],
     },
     product: {
-      update: async ({ data }: { data: { stock: { decrement: number } } }) => {
-        decrements.push(data.stock.decrement);
-        return {};
+      findFirst: async () => ({ id: 'product-1', stock: 5, controlsBatch: false }),
+      updateMany: async ({ data }: { data: { stock: number } }) => {
+        balances.push(data.stock);
+        return { count: 1 };
+      },
+    },
+    stockMovement: {
+      create: async ({ data }: { data: { quantity: number } }) => {
+        movements.push(data.quantity);
+        return data;
       },
     },
   };
@@ -144,11 +152,12 @@ test('decrements stock only for the first paid confirmation', async () => {
     await applyPaidPaymentStock(transaction as never, 'payment-1', 'order-1', { status: 'PAID' }),
     false,
   );
-  assert.deepEqual(decrements, [2]);
+  assert.deepEqual(balances, [3]);
+  assert.deepEqual(movements, [2]);
 });
 
 test('records the sale atomically even when concurrent orders consumed the remaining stock', async () => {
-  const decrements: number[] = [];
+  const balances: number[] = [];
   const transaction = {
     orderItem: {
       findMany: async () => [
@@ -156,15 +165,17 @@ test('records the sale atomically even when concurrent orders consumed the remai
       ],
     },
     product: {
-      update: async ({ data }: { data: { stock: { decrement: number } } }) => {
-        decrements.push(data.stock.decrement);
-        return {};
+      findFirst: async () => ({ id: 'product-1', stock: 1, controlsBatch: false }),
+      updateMany: async ({ data }: { data: { stock: number } }) => {
+        balances.push(data.stock);
+        return { count: 1 };
       },
     },
+    stockMovement: { create: async () => ({}) },
   };
 
   await decrementOrderStock(transaction as never, 'order-1', { allowNegative: true });
-  assert.deepEqual(decrements, [2]);
+  assert.deepEqual(balances, [-1]);
 });
 
 test('keeps unpaid cash checkout from creating negative inventory', async () => {
@@ -174,11 +185,66 @@ test('keeps unpaid cash checkout from creating negative inventory', async () => 
         { quantity: 2, product: { id: 'product-1', name: 'Creatina' }, kit: null },
       ],
     },
-    product: { updateMany: async () => ({ count: 0 }) },
+    product: {
+      findFirst: async () => ({ id: 'product-1', stock: 1, controlsBatch: false }),
+      updateMany: async () => ({ count: 0 }),
+    },
   };
 
   await assert.rejects(
     decrementOrderStock(transaction as never, 'order-1'),
     /Estoque insuficiente para Creatina/,
+  );
+});
+
+test('consumes valid batches by FEFO and records each lot used by the sale', async () => {
+  const consumed: Array<{ id: string; quantity: number }> = [];
+  const movements: Array<{ batchId?: string; quantity: number }> = [];
+  const transaction = {
+    orderItem: {
+      findMany: async () => [
+        { quantity: 3, product: { id: 'product-1', name: 'Creatina' }, kit: null },
+      ],
+    },
+    product: {
+      findFirst: async () => ({ id: 'product-1', stock: 5, controlsBatch: true }),
+      updateMany: async () => ({ count: 1 }),
+    },
+    stockBatch: {
+      findMany: async () => [
+        { id: 'batch-first', currentQuantity: 2 },
+        { id: 'batch-second', currentQuantity: 3 },
+      ],
+      updateMany: async ({
+        where,
+        data,
+      }: {
+        where: { id: string };
+        data: { currentQuantity: { decrement: number } };
+      }) => {
+        consumed.push({ id: where.id, quantity: data.currentQuantity.decrement });
+        return { count: 1 };
+      },
+    },
+    stockMovement: {
+      create: async ({ data }: { data: { batchId?: string; quantity: number } }) => {
+        movements.push(data);
+        return data;
+      },
+    },
+  };
+
+  await decrementOrderStock(transaction as never, 'order-1');
+
+  assert.deepEqual(consumed, [
+    { id: 'batch-first', quantity: 2 },
+    { id: 'batch-second', quantity: 1 },
+  ]);
+  assert.deepEqual(
+    movements.map(({ batchId, quantity }) => ({ batchId, quantity })),
+    [
+      { batchId: 'batch-first', quantity: 2 },
+      { batchId: 'batch-second', quantity: 1 },
+    ],
   );
 });

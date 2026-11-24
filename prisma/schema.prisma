@@ -103,6 +103,94 @@ enum ProductLabelStatus {
   FAILED
 }
 
+enum StockMovementType {
+  IN
+  OUT
+  ADJUSTMENT
+  INITIAL
+}
+
+enum FiscalClassificationStatus {
+  PENDING
+  SUGGESTED
+  CONFIRMED
+  BLOCKED
+}
+
+enum FiscalTaxProfile {
+  CSOSN_102
+  CSOSN_400
+  CSOSN_500
+}
+
+enum FiscalEvidenceSource {
+  GTIN
+  DFE_XML
+  MANUAL
+}
+
+enum FiscalRuleStatus {
+  DRAFT
+  APPROVED
+  DISABLED
+}
+
+enum OrderChannel {
+  STOREFRONT
+  POS
+}
+
+enum CashSessionStatus {
+  OPEN
+  CLOSED
+}
+
+enum PosPaymentMethod {
+  CASH
+  PIX
+  DEBIT_CARD
+  CREDIT_CARD
+}
+
+enum CashMovementType {
+  SUPPLY
+  WITHDRAWAL
+  CASH_SALE
+  REFUND
+  ADJUSTMENT
+}
+
+enum FiscalEnvironment {
+  HOMOLOGACAO
+  PRODUCAO
+}
+
+enum FiscalDocumentStatus {
+  PENDING
+  AUTHORIZED
+  REJECTED
+  CANCELLED
+  ERROR
+  PROCESSING
+  UNKNOWN
+}
+
+enum FiscalIssuanceAttemptStatus {
+  PENDING
+  PROCESSING
+  AUTHORIZED
+  REJECTED
+  ERROR
+  UNKNOWN
+}
+
+enum FiscalCancellationStatus {
+  PROCESSING
+  CONFIRMED
+  REJECTED
+  UNKNOWN
+}
+
 // ============================================================
 // USUÁRIOS & AUTH
 // ============================================================
@@ -119,9 +207,14 @@ model User {
   updatedAt   DateTime  @updatedAt
   deletedAt   DateTime?
 
-  orders       Order[]
-  chatSessions ChatSession[]
-  auditLogs    AuditLog[]
+  orders                 Order[]
+  chatSessions           ChatSession[]
+  auditLogs              AuditLog[]
+  stockMovements         StockMovement[]
+  openedCashSessions     CashSession[]           @relation("CashSessionOpenedBy")
+  closedCashSessions     CashSession[]           @relation("CashSessionClosedBy")
+  cashMovements          CashMovement[]
+  fiscalIssuanceAttempts FiscalIssuanceAttempt[]
 
   @@index([email])
   @@index([deletedAt])
@@ -150,28 +243,51 @@ model Category {
 }
 
 model Product {
-  id              String    @id @default(uuid())
-  name            String
-  slug            String    @unique
-  description     String?
-  unit            String    @default("UN")
-  price           Decimal   @db.Decimal(10, 2)
-  cost_price      Decimal?  @db.Decimal(10, 2)
-  price_wholesale Decimal?  @db.Decimal(10, 2)
-  stock           Int       @default(0)
-  stock_min       Int       @default(0)
-  ncm             String?
-  cfop            String?
-  sku             String?   @unique
-  imageUrl        String?
-  imageKey        String?
-  isActive        Boolean   @default(true)
-  createdAt       DateTime  @default(now())
-  updatedAt       DateTime  @updatedAt
-  deletedAt       DateTime?
+  id                  String                     @id @default(uuid())
+  name                String
+  slug                String                     @unique
+  description         String?
+  brand               String?
+  sizeLabel           String?                    @map("size_label")
+  flavor              String?
+  unit                String                     @default("UN")
+  price               Decimal                    @db.Decimal(10, 2)
+  compareAtPrice      Decimal?                   @map("compare_at_price") @db.Decimal(10, 2)
+  cost_price          Decimal?                   @db.Decimal(10, 2)
+  price_wholesale     Decimal?                   @db.Decimal(10, 2)
+  stock               Int                        @default(0)
+  stock_min           Int                        @default(0)
+  controlsBatch       Boolean                    @default(false)
+  ncm                 String?
+  cest                String?
+  cfop                String?
+  origin              Int?
+  csosn               String?
+  pisCst              String?                    @map("pis_cst")
+  cofinsCst           String?                    @map("cofins_cst")
+  taxableUnit         String?                    @map("taxable_unit")
+  fiscalStatus        FiscalClassificationStatus @default(PENDING)
+  fiscalProfile       FiscalTaxProfile?
+  fiscalSource        String?
+  fiscalConfidence    Decimal?                   @db.Decimal(5, 4)
+  fiscalRuleVersion   String?
+  fiscalBlockedReason String?
+  fiscalReviewedAt    DateTime?
+  fiscalReviewedById  String?
+  sku                 String?                    @unique
+  imageUrl            String?
+  imageKey            String?
+  isActive            Boolean                    @default(true)
+  createdAt           DateTime                   @default(now())
+  updatedAt           DateTime                   @updatedAt
+  deletedAt           DateTime?
 
-  categories Category[]
-  labelFacts ProductLabel?
+  categories     Category[]
+  labelFacts     ProductLabel?
+  barcodes       ProductBarcode[]
+  batches        StockBatch[]
+  stockMovements StockMovement[]
+  fiscalEvidence ProductFiscalEvidence[]
 
   kitItems   KitItem[]
   orderItems OrderItem[]
@@ -180,6 +296,63 @@ model Product {
   @@index([deletedAt])
   @@index([isActive])
   @@map("products")
+}
+
+model ProductBarcode {
+  id        String   @id @default(uuid())
+  code      String   @unique
+  type      String
+  isPrimary Boolean  @default(false)
+  productId String
+  createdAt DateTime @default(now())
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@index([productId])
+  @@map("product_barcodes")
+}
+
+model StockBatch {
+  id              String   @id @default(uuid())
+  productId       String
+  code            String
+  expirationDate  DateTime
+  receivedAt      DateTime @default(now())
+  initialQuantity Int
+  currentQuantity Int
+  unitCost        Decimal? @db.Decimal(10, 2)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  product        Product         @relation(fields: [productId], references: [id], onDelete: Cascade)
+  stockMovements StockMovement[]
+
+  @@unique([productId, code])
+  @@index([productId, expirationDate])
+  @@index([expirationDate])
+  @@map("stock_batches")
+}
+
+model StockMovement {
+  id            String            @id @default(uuid())
+  productId     String
+  batchId       String?
+  type          StockMovementType
+  quantity      Int
+  previousStock Int
+  newStock      Int
+  reason        String?
+  userId        String?
+  createdAt     DateTime          @default(now())
+
+  product Product     @relation(fields: [productId], references: [id], onDelete: Cascade)
+  batch   StockBatch? @relation(fields: [batchId], references: [id], onDelete: SetNull)
+  user    User?       @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([productId, createdAt])
+  @@index([batchId])
+  @@index([userId])
+  @@map("stock_movements")
 }
 
 model ProductLabel {
@@ -215,6 +388,51 @@ model ProductLabel {
   @@index([status, exactProductMatch])
   @@index([nextSyncAt])
   @@map("product_labels")
+}
+
+model ProductFiscalEvidence {
+  id              String               @id @default(uuid())
+  productId       String
+  source          FiscalEvidenceSource
+  sourceReference String
+  gtin            String?
+  ncm             String?
+  cest            String?
+  inboundTaxCode  String?
+  issuerDocument  String?
+  issuedAt        DateTime?
+  payloadHash     String
+  createdAt       DateTime             @default(now())
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([source, sourceReference, productId])
+  @@index([productId, createdAt])
+  @@index([ncm, cest])
+  @@map("product_fiscal_evidence")
+}
+
+model FiscalTaxRule {
+  id                String           @id @default(uuid())
+  name              String
+  status            FiscalRuleStatus @default(DRAFT)
+  ncm               String
+  cest              String?
+  inboundTaxCode    String?
+  profile           FiscalTaxProfile
+  outputCfop        String
+  outputOrigin      Int
+  outputPisCst      String
+  outputCofinsCst   String
+  outputTaxableUnit String
+  version           Int              @default(1)
+  approvedAt        DateTime?
+  approvedById      String?
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
+
+  @@index([status, ncm, cest])
+  @@map("fiscal_tax_rules")
 }
 
 model Kit {
@@ -259,9 +477,10 @@ model KitItem {
 // PEDIDOS
 // ============================================================
 model Order {
-  id     String      @id @default(uuid())
-  code   String      @unique // ex: HAV-00001
-  status OrderStatus @default(PENDING)
+  id      String       @id @default(uuid())
+  code    String       @unique // ex: HAV-00001
+  status  OrderStatus  @default(PENDING)
+  channel OrderChannel @default(STOREFRONT)
 
   // 👉 ADICIONE ESTES CAMPOS (Dados cruciais do cliente)
   customerName    String
@@ -284,27 +503,202 @@ model Order {
   userId String?
   user   User?   @relation(fields: [userId], references: [id])
 
+  cashSessionId     String?
+  cashSession       CashSession? @relation(fields: [cashSessionId], references: [id])
+  posIdempotencyKey String?      @unique
+
   shippingRuleId String?
   shippingRule   ShippingRule? @relation(fields: [shippingRuleId], references: [id])
 
-  items         OrderItem[]
-  payment       Payment?
-  statusHistory OrderStatusHistory[]
+  items          OrderItem[]
+  payment        Payment?
+  posPayments    PosPayment[]
+  cashMovements  CashMovement[]
+  statusHistory  OrderStatusHistory[]
+  fiscalDocument FiscalDocument?
 
   @@index([userId])
   @@index([status])
   @@index([code])
   @@index([customerPhone]) // Bom para buscas rápidas
   @@index([createdAt])
+  @@index([cashSessionId])
+  @@index([channel])
   @@map("orders")
 }
 
+model FiscalSettings {
+  id                String            @id @default("singleton")
+  externalCompanyId String            @unique
+  environment       FiscalEnvironment
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+
+  @@map("fiscal_settings")
+}
+
+model FiscalDocument {
+  id                         String                    @id @default(uuid())
+  orderId                    String                    @unique
+  model                      Int                       @default(65)
+  environment                FiscalEnvironment
+  externalCompanyId          String
+  status                     FiscalDocumentStatus      @default(PENDING)
+  idempotencyKey             String                    @unique
+  number                     String?
+  series                     String?
+  accessKey                  String?                   @unique
+  protocol                   String?
+  sefazStatus                String?
+  sefazReason                String?
+  xmlBase64                  String?                   @db.Text
+  pdfBase64                  String?                   @db.Text
+  errorMessage               String?
+  cancellationStatus         FiscalCancellationStatus?
+  cancellationReason         String?                   @db.Text
+  cancellationIdempotencyKey String?                   @unique
+  cancellationProtocol       String?
+  cancellationSefazStatus    String?
+  cancellationSefazReason    String?
+  cancellationXmlBase64      String?                   @db.Text
+  cancellationPdfBase64      String?                   @db.Text
+  cancelledAt                DateTime?
+  lastReconciledAt           DateTime?
+  reconciliationAttempts     Int                       @default(0)
+  nextReconciliationAt       DateTime?
+  reconciliationClaimToken   String?
+  reconciliationClaimUntil   DateTime?
+  createdAt                  DateTime                  @default(now())
+  updatedAt                  DateTime                  @updatedAt
+
+  order    Order                   @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  attempts FiscalIssuanceAttempt[]
+
+  @@index([status, createdAt])
+  @@index([status, nextReconciliationAt])
+  @@index([cancellationStatus, nextReconciliationAt])
+  @@index([createdAt])
+  @@index([environment, createdAt])
+  @@map("fiscal_documents")
+}
+
+model FiscalIssuanceAttempt {
+  id                String                      @id @default(uuid()) @db.Uuid
+  fiscalDocumentId  String
+  sequence          Int
+  status            FiscalIssuanceAttemptStatus @default(PENDING)
+  idempotencyKey    String                      @unique
+  environment       FiscalEnvironment
+  externalCompanyId String
+  requestHash       String?
+  number            String?
+  series            String?
+  accessKey         String?
+  protocol          String?
+  sefazStatus       String?
+  sefazReason       String?
+  xmlBase64         String?                     @db.Text
+  pdfBase64         String?                     @db.Text
+  errorMessage      String?
+  requestedById     String?
+  completedAt       DateTime?
+  createdAt         DateTime                    @default(now())
+  updatedAt         DateTime                    @updatedAt
+
+  fiscalDocument FiscalDocument @relation(fields: [fiscalDocumentId], references: [id], onDelete: Restrict)
+  requestedBy    User?          @relation(fields: [requestedById], references: [id], onDelete: SetNull)
+
+  @@unique([fiscalDocumentId, sequence])
+  @@index([fiscalDocumentId, createdAt])
+  @@index([status, createdAt])
+  @@index([requestedById])
+  @@map("fiscal_issuance_attempts")
+}
+
+model CashSession {
+  id              String            @id @default(uuid())
+  status          CashSessionStatus @default(OPEN)
+  openingBalance  Decimal           @db.Decimal(10, 2)
+  expectedBalance Decimal?          @db.Decimal(10, 2)
+  countedBalance  Decimal?          @db.Decimal(10, 2)
+  difference      Decimal?          @db.Decimal(10, 2)
+  openedAt        DateTime          @default(now())
+  closedAt        DateTime?
+  notes           String?
+  openedById      String
+  closedById      String?
+
+  openedBy  User           @relation("CashSessionOpenedBy", fields: [openedById], references: [id])
+  closedBy  User?          @relation("CashSessionClosedBy", fields: [closedById], references: [id])
+  orders    Order[]
+  movements CashMovement[]
+
+  @@index([status, openedAt])
+  @@index([openedById])
+  @@index([closedById])
+  @@map("cash_sessions")
+}
+
+model CashMovement {
+  id             String           @id @default(uuid())
+  sessionId      String
+  type           CashMovementType
+  amount         Decimal          @db.Decimal(10, 2)
+  amountTendered Decimal?         @db.Decimal(10, 2)
+  changeAmount   Decimal?         @db.Decimal(10, 2)
+  description    String?
+  orderId        String?
+  userId         String
+  createdAt      DateTime         @default(now())
+
+  session CashSession @relation(fields: [sessionId], references: [id])
+  order   Order?      @relation(fields: [orderId], references: [id])
+  user    User        @relation(fields: [userId], references: [id])
+
+  @@index([sessionId, createdAt])
+  @@index([sessionId, type])
+  @@index([orderId])
+  @@index([userId])
+  @@map("cash_movements")
+}
+
+model PosPayment {
+  id                String           @id @default(uuid())
+  orderId           String
+  method            PosPaymentMethod
+  amount            Decimal          @db.Decimal(10, 2)
+  amountTendered    Decimal?         @db.Decimal(10, 2)
+  changeAmount      Decimal          @default(0) @db.Decimal(10, 2)
+  installments      Int              @default(1)
+  authorizationCode String?
+  createdAt         DateTime         @default(now())
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId])
+  @@index([method, createdAt])
+  @@map("pos_payments")
+}
+
 model OrderItem {
-  id         String   @id @default(uuid())
-  quantity   Int
-  unitPrice  Decimal  @db.Decimal(10, 2)
-  totalPrice Decimal  @db.Decimal(10, 2)
-  createdAt  DateTime @default(now())
+  id                String                      @id @default(uuid())
+  quantity          Int
+  unitPrice         Decimal                     @db.Decimal(10, 2)
+  totalPrice        Decimal                     @db.Decimal(10, 2)
+  fiscalStatus      FiscalClassificationStatus?
+  fiscalProfile     FiscalTaxProfile?
+  fiscalProductCode String?
+  fiscalDescription String?
+  fiscalGtin        String?
+  fiscalNcm         String?
+  fiscalCest        String?
+  fiscalCfop        String?
+  fiscalOrigin      Int?
+  fiscalCsosn       String?
+  fiscalPisCst      String?
+  fiscalCofinsCst   String?
+  fiscalTaxableUnit String?
+  createdAt         DateTime                    @default(now())
 
   orderId String
   order   Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
@@ -367,15 +761,15 @@ model Payment {
 }
 
 model PaymentEvent {
-  id                 String             @id @default(uuid())
-  deduplicationKey   String             @unique
-  providerPaymentId  String
-  type               String
-  status             PaymentEventStatus @default(RECEIVED)
-  payload            Json
-  error              String?            @db.Text
-  receivedAt         DateTime            @default(now())
-  processedAt        DateTime?
+  id                String             @id @default(uuid())
+  deduplicationKey  String             @unique
+  providerPaymentId String
+  type              String
+  status            PaymentEventStatus @default(RECEIVED)
+  payload           Json
+  error             String?            @db.Text
+  receivedAt        DateTime           @default(now())
+  processedAt       DateTime?
 
   paymentId String?
   payment   Payment? @relation(fields: [paymentId], references: [id], onDelete: SetNull)

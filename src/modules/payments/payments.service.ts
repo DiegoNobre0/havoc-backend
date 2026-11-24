@@ -9,7 +9,8 @@ import { WhatsAppIntegrationService } from '../../integrations/whatsapp/whatsapp
 import { WHATSAPP_TEMPLATES } from '../../integrations/whatsapp/whatsapp.templates.js';
 import { mapMercadoPagoStatus, mercadoPagoPaymentId } from './payments.utils.js';
 import { applyPaidPaymentStock } from './payments.inventory.js';
-import { redis } from '../../shared/redis/redis.js';
+import { deleteKeysByPattern } from '../../shared/redis/redis.js';
+import { isOrderFiscalTransitionBlocked } from '../orders/orders.service.js';
 
 type MercadoPagoPayment = {
   id: string | number;
@@ -388,6 +389,21 @@ export class PaymentsService {
       }
 
       if (mappedStatus === 'REFUNDED' && payment.order.status !== 'REFUNDED') {
+        const fiscalDocument = await transaction.fiscalDocument.findUnique({
+          where: { orderId },
+          select: { status: true },
+        });
+        if (isOrderFiscalTransitionBlocked('REFUNDED', fiscalDocument?.status)) {
+          const order = await transaction.order.findUnique({
+            where: { id: orderId },
+            include: {
+              items: {
+                include: { product: { select: { name: true } }, kit: { select: { name: true } } },
+              },
+            },
+          });
+          return { order, confirmedNow, fiscalBlocked: true };
+        }
         const order = await transaction.order.update({
           where: { id: orderId },
           data: {
@@ -402,7 +418,7 @@ export class PaymentsService {
             },
           },
         });
-        return { order, confirmedNow };
+        return { order, confirmedNow, fiscalBlocked: false };
       }
       if (confirmedNow && payment.order.status === 'PENDING') {
         const order = await transaction.order.update({
@@ -419,7 +435,7 @@ export class PaymentsService {
             },
           },
         });
-        return { order, confirmedNow };
+        return { order, confirmedNow, fiscalBlocked: false };
       }
       const order = await transaction.order.findUnique({
         where: { id: orderId },
@@ -429,12 +445,15 @@ export class PaymentsService {
           },
         },
       });
-      return { order, confirmedNow };
+      return { order, confirmedNow, fiscalBlocked: false };
     });
 
+    if (synchronization.fiscalBlocked) {
+      throw new AppError('Cancele a NFC-e autorizada antes de reembolsar o pedido.', 409);
+    }
+
     if (synchronization.confirmedNow && synchronization.order) {
-      const cacheKeys = await redis.keys('catalog:products:*').catch(() => []);
-      if (cacheKeys.length > 0) await redis.del(cacheKeys).catch(() => undefined);
+      await deleteKeysByPattern('catalog:products:*').catch(() => undefined);
       await this.publishPaymentConfirmation(payment.id, synchronization.order);
     }
     return { paymentId: payment.id, status: mappedStatus };

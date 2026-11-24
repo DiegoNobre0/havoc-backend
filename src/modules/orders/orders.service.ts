@@ -1,5 +1,26 @@
+import { FiscalDocumentStatus, OrderStatus } from '@prisma/client';
 import { prisma } from '../../database/prisma.js';
 import { WHATSAPP_TEMPLATES } from '../../integrations/whatsapp/whatsapp.templates.js';
+import { AppError } from '../../shared/errors/AppError.js';
+
+export function assertOrderFiscalTransitionAllowed(
+  targetStatus: OrderStatus,
+  fiscalStatus: FiscalDocumentStatus | null | undefined,
+) {
+  if (isOrderFiscalTransitionBlocked(targetStatus, fiscalStatus)) {
+    throw new AppError('Cancele a NFC-e autorizada antes de cancelar ou reembolsar o pedido.', 409);
+  }
+}
+
+export function isOrderFiscalTransitionBlocked(
+  targetStatus: OrderStatus,
+  fiscalStatus: FiscalDocumentStatus | null | undefined,
+) {
+  const protectedTransitions: OrderStatus[] = [OrderStatus.CANCELLED, OrderStatus.REFUNDED];
+  return (
+    protectedTransitions.includes(targetStatus) && fiscalStatus === FiscalDocumentStatus.AUTHORIZED
+  );
+}
 
 export class OrderService {
   // 1. Lista os pedidos com paginação e busca
@@ -72,19 +93,27 @@ export class OrderService {
   }
 
   // 3. Atualiza o status, gera o log automático e dispara notificações no WhatsApp
-  async updateStatus(id: string, status: any, note?: string) {
-    // 1. Atualiza o pedido no banco
-    const order = await prisma.order.update({
-      where: { id },
-      data: {
-        status,
-        statusHistory: {
-          create: {
-            status,
-            note: note || `Status alterado manualmente para ${status}`,
+  async updateStatus(id: string, status: OrderStatus, note?: string) {
+    const order = await prisma.$transaction(async (tx) => {
+      const current = await tx.order.findUnique({
+        where: { id },
+        select: { fiscalDocument: { select: { status: true } } },
+      });
+      if (!current) throw new AppError('Pedido não encontrado.', 404);
+      assertOrderFiscalTransitionAllowed(status, current.fiscalDocument?.status);
+
+      return tx.order.update({
+        where: { id },
+        data: {
+          status,
+          statusHistory: {
+            create: {
+              status,
+              note: note || `Status alterado manualmente para ${status}`,
+            },
           },
         },
-      },
+      });
     });
 
     // 🔥 2. SINCRONIZAÇÃO E NOTIFICAÇÕES VIA WHATSAPP 🔥

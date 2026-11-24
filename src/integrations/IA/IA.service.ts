@@ -35,7 +35,7 @@ export class IAService {
     session: any,
     originalMessage: string,
   ): Promise<{ result: string; handoff: boolean; extractedTags: string; direct: boolean }> {
-    let result = '';
+    let result: string;
     let handoff = false;
     let extractedTags = '';
     let direct = false;

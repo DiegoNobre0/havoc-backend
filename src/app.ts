@@ -1,7 +1,7 @@
 import fastify from 'fastify';
 import cors from '@fastify/cors';
 import helmet from '@fastify/helmet';
-import rateLimit, { fastifyRateLimit } from '@fastify/rate-limit';
+import rateLimit from '@fastify/rate-limit';
 import swagger from '@fastify/swagger';
 import swaggerUi from '@fastify/swagger-ui';
 import multipart from '@fastify/multipart';
@@ -15,6 +15,7 @@ import { errorHandler } from './shared/middlewares/error.middleware.js';
 import { logger } from './shared/logger.js';
 import jwt from '@fastify/jwt';
 import { env } from './env/index.js';
+import { resolveCorsOrigin } from './shared/cors.js';
 import { authRoutes } from './modules/auth/auth.routes.js';
 import { usersRoutes } from './modules/users/users.routes.js';
 import { dashboardRoutes } from './modules/dashboard/dashboard.routes.js';
@@ -27,6 +28,11 @@ import { redis } from './shared/redis/redis.js';
 import { orderRoutes } from './modules/orders/orders.routes.js';
 import { storefrontRoutes } from './modules/storefront/storefront.routes.js';
 import { storefrontConsultantRoutes } from './modules/storefrontConsultant/storefrontConsultant.routes.js';
+import { posRoutes } from './modules/pos/pos.routes.js';
+import { fiscalRoutes } from './modules/fiscal/fiscal.routes.js';
+import { prisma } from './database/prisma.js';
+import { fiscalReconciliationWorker } from './shared/worker/fiscal-reconciliation.worker.js';
+import { fiscalWorkerOperationalStatus, promiseWithTimeout } from './shared/health.js';
 
 export const app = fastify({
   loggerInstance: logger,
@@ -37,7 +43,7 @@ app.setSerializerCompiler(serializerCompiler);
 
 app.setErrorHandler(errorHandler);
 
-app.register(fastifyRateLimit, {
+app.register(rateLimit, {
   max: 100, // Limite global padrão: 100 requisições
   timeWindow: '1 minute', // a cada 1 minuto por IP
   redis: redis, // Salva a contagem no seu Redis!
@@ -53,19 +59,17 @@ app.register(fastifyRateLimit, {
 // Segurança base
 app.register(helmet);
 app.register(cors, {
-  origin: '*',
+  origin: resolveCorsOrigin({
+    nodeEnv: env.NODE_ENV,
+    corsAllowedOrigins: env.CORS_ALLOWED_ORIGINS,
+    storefrontUrl: env.STOREFRONT_URL,
+  }),
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'], // 👈 O PATCH e OPTIONS precisam estar aqui!
   allowedHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key', 'X-Consultant-Token'],
 });
 app.register(jwt, {
   secret: env.JWT_SECRET,
-});
-
-// Proteção contra DDoS básico
-app.register(rateLimit, {
-  max: 100,
-  timeWindow: '1 minute',
 });
 
 // Configuração do Swagger / OpenAPI
@@ -95,13 +99,46 @@ app.register(swaggerUi, {
 
 app.register(multipart);
 
-// Rota de Healthcheck
-app.get('/health', async (request, reply) => {
-  return reply.status(200).send({
+function livenessPayload() {
+  return {
     status: 'ok',
     timestamp: new Date().toISOString(),
-    uptime: process.uptime(), // Quanto tempo o servidor está no ar
-    memoryUsage: process.memoryUsage(), // Para monitorar vazamento de memória
+    uptime: process.uptime(),
+    memoryUsage: process.memoryUsage(),
+  };
+}
+
+app.get('/health', { config: { rateLimit: false } }, async (_request, reply) => {
+  return reply.status(200).send(livenessPayload());
+});
+
+app.get('/livez', { config: { rateLimit: false } }, async (_request, reply) => {
+  return reply.status(200).send(livenessPayload());
+});
+
+app.get('/readyz', { config: { rateLimit: false } }, async (_request, reply) => {
+  let databaseReady: boolean;
+  try {
+    await promiseWithTimeout(prisma.$queryRaw`SELECT 1`, 2_000);
+    databaseReady = true;
+  } catch {
+    databaseReady = false;
+  }
+
+  const worker = fiscalReconciliationWorker.snapshot();
+  const workerStatus = fiscalWorkerOperationalStatus(worker);
+  const ready = databaseReady && workerStatus.ready;
+
+  return reply.status(ready ? 200 : 503).send({
+    status: ready ? 'ok' : 'unavailable',
+    timestamp: new Date().toISOString(),
+    checks: {
+      database: databaseReady ? 'ok' : 'unavailable',
+      fiscalReconciliation: {
+        status: workerStatus.status,
+        ...worker,
+      },
+    },
   });
 });
 
@@ -116,3 +153,5 @@ app.register(paymentsRoutes, { prefix: '/payments' });
 app.register(orderRoutes, { prefix: '/orders' });
 app.register(storefrontRoutes, { prefix: '/storefront' });
 app.register(storefrontConsultantRoutes, { prefix: '/storefront/consultant' });
+app.register(posRoutes, { prefix: '/pos' });
+app.register(fiscalRoutes, { prefix: '/fiscal' });

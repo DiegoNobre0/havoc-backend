@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { prisma } from '../../database/prisma.js';
-import { env } from '../../env/index.js';
 import { AppError } from '../../shared/errors/AppError.js';
-import { redis } from '../../shared/redis/redis.js';
+import { createCheckoutToken, isValidCheckoutToken } from '../../shared/checkout-token.js';
+import { deleteKeysByPattern, redis } from '../../shared/redis/redis.js';
 import { newOrderEvent, orderPrintEvent } from '../../shared/order-events.js';
 import { decrementOrderStock } from '../payments/payments.inventory.js';
 import { io } from '../../shared/socket/socket.js';
@@ -11,6 +11,18 @@ import { PaymentsService } from '../payments/payments.service.js';
 import type { CheckoutBody } from './storefront.schemas.js';
 
 const FALLBACK_SHIPPING_COST = new Prisma.Decimal(15);
+export const FREE_SHIPPING_THRESHOLD = new Prisma.Decimal(300);
+export const FREE_SHIPPING_MAX_REGION_COST = new Prisma.Decimal(15);
+
+export function calculateStorefrontShippingCost(
+  subtotal: Prisma.Decimal,
+  rulePrice: Prisma.Decimal,
+): Prisma.Decimal {
+  if (rulePrice.lte(FREE_SHIPPING_MAX_REGION_COST) && subtotal.gte(FREE_SHIPPING_THRESHOLD)) {
+    return new Prisma.Decimal(0);
+  }
+  return rulePrice;
+}
 const checkoutOrderInclude = Prisma.validator<Prisma.OrderInclude>()({
   items: {
     include: { product: { select: { name: true } }, kit: { select: { name: true } } },
@@ -135,6 +147,11 @@ export class StorefrontCheckoutService {
       }
     }
 
+    const subtotal = orderItems.reduce(
+      (total, item) => total.add(item.totalPrice),
+      new Prisma.Decimal(0),
+    );
+
     let shippingCost = new Prisma.Decimal(0);
     let shippingRuleId: string | null = null;
     let deliveryAddress: string | null = null;
@@ -157,7 +174,7 @@ export class StorefrontCheckoutService {
         ) {
           throw new AppError('O bairro do endereço não corresponde à região de entrega.', 400);
         }
-        shippingCost = rule.price;
+        shippingCost = calculateStorefrontShippingCost(subtotal, rule.price);
         shippingRuleId = rule.id;
       } else {
         shippingCost = FALLBACK_SHIPPING_COST;
@@ -165,10 +182,6 @@ export class StorefrontCheckoutService {
       deliveryAddress = this.formatAddress(address);
     }
 
-    const subtotal = orderItems.reduce(
-      (total, item) => total.add(item.totalPrice),
-      new Prisma.Decimal(0),
-    );
     const discount = new Prisma.Decimal(0);
     const total = subtotal.add(shippingCost).sub(discount);
     const code = `HAV-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
@@ -219,8 +232,7 @@ export class StorefrontCheckoutService {
     });
 
     if (input.paymentMethod === 'CASH') {
-      const cacheKeys = await redis.keys('catalog:products:*').catch(() => []);
-      if (cacheKeys.length > 0) await redis.del(cacheKeys).catch(() => undefined);
+      await deleteKeysByPattern('catalog:products:*').catch(() => undefined);
     }
 
     await onOrderCreated?.(order.id);
@@ -398,41 +410,11 @@ export class StorefrontCheckoutService {
   }
 
   private createToken(orderId: string) {
-    const payload = Buffer.from(
-      JSON.stringify({ orderId, expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000 }),
-    ).toString('base64url');
-    const signature = crypto
-      .createHmac('sha256', env.JWT_SECRET)
-      .update(payload)
-      .digest('base64url');
-    return `${payload}.${signature}`;
+    return createCheckoutToken(orderId);
   }
 
   private isValidToken(orderId: string, token: string) {
-    const [payload, providedSignature, extra] = token.split('.');
-    if (!payload || !providedSignature || extra) return false;
-    let tokenPayload: { orderId?: string; expiresAt?: number };
-    try {
-      tokenPayload = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
-        orderId?: string;
-        expiresAt?: number;
-      };
-    } catch {
-      return false;
-    }
-    if (
-      tokenPayload.orderId !== orderId ||
-      typeof tokenPayload.expiresAt !== 'number' ||
-      tokenPayload.expiresAt < Date.now()
-    ) {
-      return false;
-    }
-    const expectedSignature = crypto.createHmac('sha256', env.JWT_SECRET).update(payload).digest();
-    const providedBuffer = Buffer.from(providedSignature, 'base64url');
-    return (
-      providedBuffer.length === expectedSignature.length &&
-      crypto.timingSafeEqual(providedBuffer, expectedSignature)
-    );
+    return isValidCheckoutToken(orderId, token);
   }
 
   private formatAddress(

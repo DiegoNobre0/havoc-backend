@@ -2,6 +2,11 @@ import { OrderStatus, Prisma } from '@prisma/client';
 import { prisma } from '../../database/prisma.js';
 import { AppError } from '../../shared/errors/AppError.js';
 import type { CatalogQuery } from './storefront.schemas.js';
+import {
+  isWheyStorefrontItem,
+  sortBestSellersWithWheyFirst,
+  sortStorefrontCatalogItems,
+} from './storefront.sorting.js';
 
 const successfulOrderStatuses: OrderStatus[] = ['CONFIRMED', 'PROCESSING', 'SHIPPED', 'DELIVERED'];
 
@@ -10,8 +15,12 @@ const productSelect = Prisma.validator<Prisma.ProductSelect>()({
   name: true,
   slug: true,
   description: true,
+  brand: true,
+  sizeLabel: true,
+  flavor: true,
   unit: true,
   price: true,
+  compareAtPrice: true,
   price_wholesale: true,
   stock: true,
   sku: true,
@@ -94,8 +103,13 @@ export class StorefrontService {
       name: product.name,
       slug: product.slug,
       description: product.description,
+      brand: product.brand,
+      sizeLabel: product.sizeLabel,
+      flavor: product.flavor,
+      unit: product.unit,
       imageUrl: product.imageUrl,
       price: Number(product.price),
+      compareAtPrice: product.compareAtPrice === null ? null : Number(product.compareAtPrice),
       available: product.stock > 0,
       categories: product.categories,
       createdAt: product.createdAt.toISOString(),
@@ -120,6 +134,10 @@ export class StorefrontService {
       description: kit.description,
       imageUrl: kit.imageUrl,
       price: Number(kit.finalPrice),
+      originalPrice: kit.items.reduce(
+        (total, item) => total + Number(item.product.price) * item.quantity,
+        0,
+      ),
       available:
         kit.items.length > 0 &&
         kit.items.every(
@@ -133,7 +151,6 @@ export class StorefrontService {
 
   async getCatalog(query: CatalogQuery) {
     const { page, limit, search, categoryId, type } = query;
-    const take = page * limit;
     const productWhere: Prisma.ProductWhereInput = {
       isActive: true,
       deletedAt: null,
@@ -141,6 +158,8 @@ export class StorefrontService {
         OR: [
           { name: { contains: search, mode: 'insensitive' } },
           { description: { contains: search, mode: 'insensitive' } },
+          { brand: { contains: search, mode: 'insensitive' } },
+          { flavor: { contains: search, mode: 'insensitive' } },
         ],
       }),
       ...(categoryId && {
@@ -177,7 +196,6 @@ export class StorefrontService {
         ? prisma.product.findMany({
             where: productWhere,
             select: productSelect,
-            take,
             orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
           })
         : Promise.resolve([]),
@@ -186,24 +204,16 @@ export class StorefrontService {
         ? prisma.kit.findMany({
             where: kitWhere,
             select: kitSelect,
-            take,
             orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
           })
         : Promise.resolve([]),
     ]);
 
     const offset = (page - 1) * limit;
-    const data = [
+    const data = sortStorefrontCatalogItems([
       ...products.map((product) => this.mapProduct(product)),
       ...kits.map((kit) => this.mapKit(kit)),
-    ]
-      .sort(
-        (a, b) =>
-          b.createdAt.localeCompare(a.createdAt) ||
-          b.id.localeCompare(a.id) ||
-          b.type.localeCompare(a.type),
-      )
-      .slice(offset, offset + limit);
+    ]).slice(offset, offset + limit);
     const total = productTotal + kitTotal;
 
     return {
@@ -318,6 +328,42 @@ export class StorefrontService {
     const fallbackApplied = period !== 'all' && ranking.length < limit;
 
     if (fallbackApplied) ranking = await this.buildSalesRanking();
+
+    ranking = sortBestSellersWithWheyFirst(ranking);
+
+    if (!ranking.some((item) => isWheyStorefrontItem(item) && item.available)) {
+      const fallbackWhey = await prisma.product.findFirst({
+        where: {
+          isActive: true,
+          deletedAt: null,
+          stock: { gt: 0 },
+          OR: [
+            { name: { contains: 'whey', mode: 'insensitive' } },
+            {
+              categories: {
+                some: {
+                  isActive: true,
+                  deletedAt: null,
+                  OR: [
+                    { name: { contains: 'whey', mode: 'insensitive' } },
+                    { slug: { contains: 'whey', mode: 'insensitive' } },
+                  ],
+                },
+              },
+            },
+          ],
+        },
+        select: productSelect,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      });
+
+      if (fallbackWhey) {
+        ranking = [
+          { ...this.mapProduct(fallbackWhey), soldQuantity: 0 },
+          ...ranking.filter((item) => !(item.type === 'product' && item.id === fallbackWhey.id)),
+        ];
+      }
+    }
 
     return {
       data: ranking.slice(0, limit),

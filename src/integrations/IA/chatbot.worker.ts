@@ -97,7 +97,7 @@ export const chatbotWorker = new Worker(
 
       // ── Multimodal ───────────────────────────────────────────
       let textoFinal = message.content;
-      let textoParaHistorico = message.content;
+      const textoParaHistorico = message.content;
 
       if (message.type === 'audio') {
         console.log(`[Worker] 🎤 Áudio (ID: ${message.content})`);

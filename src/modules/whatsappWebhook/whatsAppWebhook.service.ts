@@ -6,22 +6,36 @@ import { whatsappQueue } from '../../shared/worker/whatsapp.queue.js';
 export class WhatsAppWebhookService {
   // ─── 1. Verificação de Token e Assinatura ──────────────────
   verifyToken(mode: string, token: string, challenge: string) {
-    const verifyToken = process.env.WHATSAPP_VERIFY_TOKEN || 'havoc_suplementos_2026';
-    if (mode === 'subscribe' && token === verifyToken) return challenge;
+    const verifyToken =
+      process.env.WHATSAPP_VERIFY_TOKEN ||
+      (process.env.NODE_ENV === 'production' ? '' : 'havoc_suplementos_2026');
+    if (verifyToken && mode === 'subscribe' && token === verifyToken) return challenge;
     throw new Error('Verification failed');
   }
 
-  verifySignature(signature: string, rawBody: string) {
+  verifySignature(signature: string | undefined, rawBody: string) {
     const appSecret = process.env.META_APP_SECRET;
     if (!appSecret) {
+      if (process.env.NODE_ENV === 'production') {
+        console.error('🚨 META_APP_SECRET não configurado em produção. Rejeitando webhook.');
+        return false;
+      }
       console.warn('⚠️ META_APP_SECRET não configurado. Pulando validação.');
       return true;
+    }
+    if (!signature || !signature.startsWith('sha256=')) {
+      return false;
     }
     const expectedHash = crypto
       .createHmac('sha256', appSecret)
       .update(rawBody, 'utf8')
       .digest('hex');
-    return crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(`sha256=${expectedHash}`));
+    const expected = Buffer.from(`sha256=${expectedHash}`, 'utf8');
+    const received = Buffer.from(signature, 'utf8');
+    if (received.length !== expected.length) {
+      return false;
+    }
+    return crypto.timingSafeEqual(received, expected);
   }
 
   // ─── 2. Fluxo Principal ────────────────────────────────────

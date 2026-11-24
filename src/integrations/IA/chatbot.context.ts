@@ -253,7 +253,7 @@ export class ChatbotContext {
     return this.listarProdutosConsultor(termoBusca);
     /* legacy search retained below temporarily for surrounding WhatsApp behavior */
     // 1. Limpeza inteligente e Tradução Universal de Suplementos
-    let termoLimpo = termoBusca
+    const termoLimpo = termoBusca
       .normalize('NFD')
       .replace(/[\u0300-\u036f]/g, '')
       .toLowerCase()
@@ -443,7 +443,7 @@ export class ChatbotContext {
     // Função interna para formatar o Produto
     const formatarProduto = (p: any) => {
       let text = '';
-      let img = p.imageUrl ? String(p.imageUrl).trim() : '';
+      const img = p.imageUrl ? String(p.imageUrl).trim() : '';
       if (img && img.startsWith('http')) text += `[IMG:${img}]\n`;
       text += `📦 *${p.name}*\n💰 *R$ ${Number(p.price).toFixed(2)}*\n`;
       if (p.description) text += `📝 ${p.description}\n`;
@@ -455,7 +455,7 @@ export class ChatbotContext {
     // Função interna para formatar o Kit
     const formatarKit = (k: any) => {
       let text = '';
-      let img = k.imageUrl ? String(k.imageUrl).trim() : '';
+      const img = k.imageUrl ? String(k.imageUrl).trim() : '';
       if (img && img.startsWith('http')) text += `[IMG:${img}]\n`;
       const itens = k.items.map((i: any) => `${i.quantity}x ${i.product.name}`).join(', ');
       text += `🔥 *${k.name}*\n💰 *R$ ${Number(k.finalPrice).toFixed(2)}*\n📝 Composição: ${itens}\n`;
@@ -482,7 +482,7 @@ export class ChatbotContext {
     if (kitExato) return formatarKit(kitExato);
 
     // 👉 TENTATIVA 2: FALLBACK (Busca fragmentada caso o cliente tenha digitado só um pedaço na mão)
-    let termoLimpo = nomeProduto
+    const termoLimpo = nomeProduto
       .normalize('NFD')
       .replace(/[\u0300-\u036f]/g, '') // Tira acentos
       .toLowerCase();

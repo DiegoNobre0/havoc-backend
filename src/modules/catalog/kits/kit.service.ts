@@ -1,5 +1,5 @@
 import { prisma } from '../../../database/prisma.js';
-import { redis } from '../../../shared/redis/redis.js';
+import { deleteKeysByPattern } from '../../../shared/redis/redis.js';
 
 interface KitCreateData {
   name: string;
@@ -13,8 +13,7 @@ interface KitCreateData {
 export class KitService {
   private CACHE_PREFIX = 'catalog:kits:';
   private async clearCache() {
-    const keys = await redis.keys(`${this.CACHE_PREFIX}*`);
-    if (keys.length > 0) await redis.del(keys);
+    await deleteKeysByPattern(`${this.CACHE_PREFIX}*`);
   }
 
   async findMany(page: number, limit: number, search?: string) {

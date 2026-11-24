@@ -1,19 +1,28 @@
 import { FastifyRequest, FastifyReply } from 'fastify';
 import { ProductService } from './product.service.js';
 import { StorageService } from '../../../shared/services/storage.service.js';
-import { createProductSchema, updateProductSchema } from '../catalog.schemas.js';
+import {
+  createProductSchema,
+  fiscalClassificationSchema,
+  lookupBarcodeSchema,
+  updateProductSchema,
+} from '../catalog.schemas.js';
 import z from 'zod';
 import { ProductFactsService } from '../productFacts/product-facts.service.js';
+import { ProductBarcodeLookupService } from './product-barcode-lookup.service.js';
 import type { SyncProductLabelInput } from '../productFacts/product-facts.schemas.js';
 import { AppError } from '../../../shared/errors/AppError.js';
 
 type CreateProductBody = z.infer<typeof createProductSchema>;
 type UpdateProductBody = z.infer<typeof updateProductSchema>;
+type FiscalClassificationBody = z.infer<typeof fiscalClassificationSchema>;
+type LookupBarcodeBody = z.infer<typeof lookupBarcodeSchema>;
 
 export class ProductController {
   private service = new ProductService();
   private storage = new StorageService();
   private factsService = new ProductFactsService();
+  private barcodeLookup = new ProductBarcodeLookupService();
 
   private mapBodyToProductData(body: CreateProductBody | UpdateProductBody) {
     const { stock_qty, category_ids, ...rest } = body;
@@ -25,11 +34,14 @@ export class ProductController {
   }
 
   async list(request: FastifyRequest<{ Querystring: any }>, reply: FastifyReply) {
-    const { page = 1, limit = 10, search, categoryId, isActive }: any = request.query;
+    const { page = 1, limit = 10, search, categoryId, isActive, lowStock }: any = request.query;
 
     let parsedIsActive;
     if (isActive === 'true') parsedIsActive = true;
     else if (isActive === 'false') parsedIsActive = false;
+    let parsedLowStock;
+    if (lowStock === 'true') parsedLowStock = true;
+    else if (lowStock === 'false') parsedLowStock = false;
 
     const data = await this.service.findMany(
       Number(page),
@@ -37,20 +49,24 @@ export class ProductController {
       search,
       categoryId,
       parsedIsActive,
+      parsedLowStock,
     );
 
     return reply.send(data);
   }
 
   async create(request: FastifyRequest<{ Body: CreateProductBody }>, reply: FastifyReply) {
-    try {
-      const data = this.mapBodyToProductData(request.body);
-      const product = await this.service.create(data);
-      return reply.status(201).send(product);
-    } catch (error) {
-      console.error(error);
-      return reply.status(500).send({ message: 'Erro ao criar produto.' });
-    }
+    const data = this.mapBodyToProductData(request.body);
+    const product = await this.service.create(data, request.user.sub);
+    return reply.status(201).send(product);
+  }
+
+  async resolve(request: FastifyRequest<{ Params: { code: string } }>, reply: FastifyReply) {
+    return reply.send(await this.service.resolve(request.params.code));
+  }
+
+  async lookupBarcode(request: FastifyRequest<{ Body: LookupBarcodeBody }>, reply: FastifyReply) {
+    return reply.send(await this.barcodeLookup.lookup(request.body.code));
   }
 
   async detail(request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) {
@@ -74,15 +90,19 @@ export class ProductController {
     request: FastifyRequest<{ Params: { id: string }; Body: UpdateProductBody }>,
     reply: FastifyReply,
   ) {
-    try {
-      const { id } = request.params;
-      const data = this.mapBodyToProductData(request.body);
-      const product = await this.service.update(id, data);
-      return reply.send(product);
-    } catch (error) {
-      console.error(error);
-      return reply.status(500).send({ message: 'Erro ao atualizar produto.' });
-    }
+    const { id } = request.params;
+    const data = this.mapBodyToProductData(request.body);
+    const product = await this.service.update(id, data);
+    return reply.send(product);
+  }
+
+  async classifyFiscal(
+    request: FastifyRequest<{ Params: { id: string }; Body: FiscalClassificationBody }>,
+    reply: FastifyReply,
+  ) {
+    return reply.send(
+      await this.service.classifyFiscal(request.params.id, request.body, request.user.sub),
+    );
   }
 
   async remove(request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) {

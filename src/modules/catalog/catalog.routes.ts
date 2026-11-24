@@ -13,6 +13,13 @@ import {
   createKitSchema,
   kitQuerySchema,
   updateKitSchema,
+  resolveProductParamSchema,
+  lookupBarcodeSchema,
+  stockMovementSchema,
+  stockMovementQuerySchema,
+  batchQuerySchema,
+  stockSummaryQuerySchema,
+  fiscalClassificationSchema,
 } from './catalog.schemas.js';
 import { syncProductLabelSchema } from './productFacts/product-facts.schemas.js';
 
@@ -21,12 +28,15 @@ import { CategoryController } from './categories/category.controller.js';
 import { ProductController } from './products/product.controller.js';
 import { KitController } from './kits/kit.controller.js';
 import { verifyJwt } from '../../shared/middlewares/verify-jwt.js';
+import { StockController } from './products/stock.controller.js';
+import { authorizeRoles } from '../../shared/middlewares/role.middleware.js';
 
 export async function catalogRoutes(app: FastifyInstance) {
   // Instância dos Controllers
   const categoryController = new CategoryController();
   const productController = new ProductController();
   const kitController = new KitController();
+  const stockController = new StockController();
 
   // Middleware de Autenticação (Protege todas as rotas de catálogo)
   app.addHook('onRequest', verifyJwt);
@@ -107,6 +117,83 @@ export async function catalogRoutes(app: FastifyInstance) {
   );
 
   app.withTypeProvider<ZodTypeProvider>().get(
+    '/products/resolve/:code',
+    {
+      schema: {
+        tags: ['Catálogo - Produtos'],
+        summary: 'Resolve um produto por código de barras ou SKU',
+        params: resolveProductParamSchema,
+      },
+    },
+    productController.resolve.bind(productController),
+  );
+
+  app.withTypeProvider<ZodTypeProvider>().post(
+    '/products/lookup-barcode',
+    {
+      preHandler: [authorizeRoles(['ADMIN', 'OPERADOR'])],
+      schema: {
+        tags: ['Catálogo - Produtos'],
+        summary:
+          'Busca dados e tabela nutricional do produto pelo código de barras usando fontes gratuitas e IA',
+        body: lookupBarcodeSchema,
+      },
+    },
+    productController.lookupBarcode.bind(productController),
+  );
+
+  app.withTypeProvider<ZodTypeProvider>().get(
+    '/stock/summary',
+    {
+      schema: {
+        tags: ['Catálogo - Estoque'],
+        summary: 'Retorna indicadores consolidados de estoque e lotes',
+        querystring: stockSummaryQuerySchema,
+      },
+    },
+    stockController.summary.bind(stockController),
+  );
+
+  app.withTypeProvider<ZodTypeProvider>().post(
+    '/products/:id/stock-movements',
+    {
+      schema: {
+        tags: ['Catálogo - Estoque'],
+        summary: 'Registra entrada, saída ou ajuste de estoque',
+        params: idParamSchema,
+        body: stockMovementSchema,
+      },
+    },
+    stockController.createMovement.bind(stockController),
+  );
+
+  app.withTypeProvider<ZodTypeProvider>().get(
+    '/products/:id/stock-movements',
+    {
+      schema: {
+        tags: ['Catálogo - Estoque'],
+        summary: 'Lista o histórico de movimentações do produto',
+        params: idParamSchema,
+        querystring: stockMovementQuerySchema,
+      },
+    },
+    stockController.listMovements.bind(stockController),
+  );
+
+  app.withTypeProvider<ZodTypeProvider>().get(
+    '/products/:id/batches',
+    {
+      schema: {
+        tags: ['Catálogo - Estoque'],
+        summary: 'Lista os lotes do produto',
+        params: idParamSchema,
+        querystring: batchQuerySchema,
+      },
+    },
+    stockController.listBatches.bind(stockController),
+  );
+
+  app.withTypeProvider<ZodTypeProvider>().get(
     '/products/:id',
     {
       schema: {
@@ -141,6 +228,20 @@ export async function catalogRoutes(app: FastifyInstance) {
       },
     },
     productController.syncLabel.bind(productController),
+  );
+
+  app.withTypeProvider<ZodTypeProvider>().put(
+    '/products/:id/fiscal-classification',
+    {
+      preHandler: [authorizeRoles(['ADMIN'])],
+      schema: {
+        tags: ['Catálogo - Fiscal'],
+        summary: 'Sugere, confirma ou bloqueia a classificação fiscal do produto',
+        params: idParamSchema,
+        body: fiscalClassificationSchema,
+      },
+    },
+    productController.classifyFiscal.bind(productController),
   );
 
   app.withTypeProvider<ZodTypeProvider>().put(

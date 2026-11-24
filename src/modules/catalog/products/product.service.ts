@@ -1,13 +1,17 @@
 import { prisma } from '../../../database/prisma.js';
-import { redis } from '../../../shared/redis/redis.js';
+import { deleteKeysByPattern, redis } from '../../../shared/redis/redis.js';
 import crypto from 'crypto';
 import { imageScraperQueue } from '../../../shared/worker/image-scraper.worker.js';
 import { PDFParse } from 'pdf-parse';
+import type { FiscalClassificationInput } from '../catalog.schemas.js';
 import { pdfImportItemSchema } from '../catalog.schemas.js';
 import { parseClippInventoryText } from './product-import.parser.js';
 import { enrichImportedProducts } from './product-import.enrichment.js';
 import { productIdentityHash } from '../productFacts/product-facts.identity.js';
 import { enqueueProductLabelSync } from '../../../shared/worker/product-label.queue.js';
+import { Prisma } from '@prisma/client';
+import { AppError } from '../../../shared/errors/AppError.js';
+import { gtinType, isUsableExpirationDate } from './stock.utils.js';
 
 function normalizedCatalogName(value: string) {
   return value
@@ -26,8 +30,7 @@ export class ProductService {
   private CACHE_PREFIX = 'catalog:products:';
 
   private async clearCache() {
-    const keys = await redis.keys(`${this.CACHE_PREFIX}*`);
-    if (keys.length > 0) await redis.del(keys);
+    await deleteKeysByPattern(`${this.CACHE_PREFIX}*`);
   }
 
   private async enqueueLabelSync(productId: string, productName: string, labelVersion = 1) {
@@ -46,27 +49,43 @@ export class ProductService {
     search?: string,
     categoryId?: string,
     isActive?: boolean,
+    lowStock?: boolean,
   ) {
     // Garante conversão numérica para evitar NaN no skip
     const pageNum = Number(page) || 1;
     const limitNum = Number(limit) || 2000;
 
-    const cacheKey = `${this.CACHE_PREFIX}page:${pageNum}:limit:${limitNum}:search:${search || 'all'}:cat:${categoryId || 'all'}:active:${isActive ?? 'all'}`;
+    const cacheKey = `${this.CACHE_PREFIX}page:${pageNum}:limit:${limitNum}:search:${search || 'all'}:cat:${categoryId || 'all'}:active:${isActive ?? 'all'}:low:${lowStock ?? 'all'}`;
     const cached = await redis.get(cacheKey);
     if (cached) return JSON.parse(cached);
 
     const skip = (pageNum - 1) * limitNum;
-    const where: any = { deletedAt: null };
+    const baseWhere: Prisma.ProductWhereInput = { deletedAt: null };
 
-    if (search) where.name = { contains: search, mode: 'insensitive' };
-
-    if (categoryId) {
-      where.categories = { some: { id: categoryId } };
+    if (search) {
+      baseWhere.OR = [
+        { name: { contains: search, mode: 'insensitive' } },
+        { sku: { contains: search, mode: 'insensitive' } },
+        { barcodes: { some: { code: { contains: search } } } },
+      ];
     }
 
-    if (isActive !== undefined) where.isActive = isActive;
+    if (categoryId) {
+      baseWhere.categories = { some: { id: categoryId } };
+    }
 
-    const [total, products] = await Promise.all([
+    if (isActive !== undefined) baseWhere.isActive = isActive;
+    const lowStockFilter: Prisma.ProductWhereInput = {
+      stock: { lte: prisma.product.fields.stock_min },
+    };
+    const where: Prisma.ProductWhereInput =
+      lowStock === undefined
+        ? baseWhere
+        : lowStock
+          ? { AND: [baseWhere, lowStockFilter] }
+          : { AND: [baseWhere, { NOT: lowStockFilter }] };
+
+    const [total, products, lowStockCount] = await Promise.all([
       prisma.product.count({ where }),
       prisma.product.findMany({
         where,
@@ -75,21 +94,33 @@ export class ProductService {
         include: {
           categories: { select: { id: true, name: true } },
           labelFacts: true,
+          barcodes: { orderBy: [{ isPrimary: 'desc' }, { createdAt: 'asc' }] },
+          batches: {
+            where: { currentQuantity: { gt: 0 } },
+            orderBy: { expirationDate: 'asc' },
+          },
         },
         orderBy: { createdAt: 'desc' },
       }),
+      prisma.product.count({ where: { AND: [baseWhere, lowStockFilter] } }),
     ]);
 
     const result = {
       data: products,
-      meta: { total, page: pageNum, limit: limitNum, totalPages: Math.ceil(total / limitNum) },
+      meta: {
+        total,
+        page: pageNum,
+        limit: limitNum,
+        totalPages: Math.ceil(total / limitNum),
+        lowStockCount,
+      },
     };
 
     await redis.set(cacheKey, JSON.stringify(result), 'EX', 600);
     return result;
   }
 
-  async create(data: any) {
+  async create(data: any, userId?: string) {
     // 1. Extraímos o category_ids exato que veio do frontend
     const {
       category_ids,
@@ -98,9 +129,24 @@ export class ProductService {
       stock,
       manufacturer,
       manufacturerDomain,
+      labelSourceUrl,
+      labelSourceTitle,
       labelFacts,
+      barcodes = [],
+      initialBatchCode,
+      initialBatchExpirationDate,
       ...rest
     } = data;
+
+    const hasVerifiedLabelInput = Boolean(
+      labelFacts &&
+      labelSourceUrl &&
+      manufacturerDomain &&
+      (labelFacts.nutritionFacts?.length ||
+        labelFacts.ingredients ||
+        labelFacts.servingSize ||
+        labelFacts.usageInstructions),
+    );
 
     // Garantia dupla: pega a variável que estiver preenchida
     const catsToConnect = category_ids || categoryIds;
@@ -114,30 +160,109 @@ export class ProductService {
       rest.slug = `${rest.slug}-${hash}`;
     }
 
+    const initialStock = stock_qty ?? stock ?? 0;
+    if (
+      rest.controlsBatch &&
+      initialStock > 0 &&
+      (!initialBatchCode || !initialBatchExpirationDate)
+    ) {
+      throw new AppError('Lote e validade são obrigatórios para o estoque inicial.', 422);
+    }
+    if (
+      rest.controlsBatch &&
+      initialStock > 0 &&
+      !isUsableExpirationDate(initialBatchExpirationDate)
+    ) {
+      throw new AppError('A validade do lote inicial deve estar no futuro.', 422);
+    }
     const identityHash = productIdentityHash(rest.name);
-    const product = await prisma.product.create({
-      data: {
-        ...rest,
-        stock: stock_qty ?? stock,
-        categories: catsToConnect
-          ? { connect: catsToConnect.map((id: string) => ({ id })) }
-          : undefined,
-        labelFacts: {
-          create: {
-            ...labelFacts,
-            manufacturer,
-            manufacturerDomain,
-            status: 'PENDING',
-            exactProductMatch: false,
-            identityHash,
+    const product = await prisma.$transaction(
+      async (tx) => {
+        const created = await tx.product.create({
+          data: {
+            ...rest,
+            stock: initialStock,
+            categories: catsToConnect
+              ? { connect: catsToConnect.map((id: string) => ({ id })) }
+              : undefined,
+            barcodes:
+              barcodes.length > 0
+                ? {
+                    create: barcodes.map((code: string, index: number) => ({
+                      code,
+                      type: gtinType(code)!,
+                      isPrimary: index === 0,
+                    })),
+                  }
+                : undefined,
+            labelFacts: {
+              create: {
+                ...labelFacts,
+                manufacturer,
+                manufacturerDomain,
+                ...(hasVerifiedLabelInput
+                  ? {
+                      status: 'SOURCE_MATCHED',
+                      exactProductMatch: true,
+                      sourceUrl: labelSourceUrl,
+                      sourceTitle: labelSourceTitle ?? null,
+                      sourceRetrievedAt: new Date(),
+                    }
+                  : {
+                      status: 'PENDING',
+                      exactProductMatch: false,
+                    }),
+                identityHash,
+              },
+            },
           },
-        },
+        });
+
+        if (initialStock > 0) {
+          let batchId: string | undefined;
+          if (rest.controlsBatch) {
+            const batch = await tx.stockBatch.create({
+              data: {
+                productId: created.id,
+                code: initialBatchCode,
+                expirationDate: initialBatchExpirationDate,
+                initialQuantity: initialStock,
+                currentQuantity: initialStock,
+              },
+            });
+            batchId = batch.id;
+          }
+          await tx.stockMovement.create({
+            data: {
+              productId: created.id,
+              ...(batchId !== undefined && { batchId }),
+              type: 'INITIAL',
+              quantity: initialStock,
+              previousStock: 0,
+              newStock: initialStock,
+              reason: 'Estoque inicial',
+              ...(userId !== undefined && { userId }),
+            },
+          });
+        }
+
+        return tx.product.findUniqueOrThrow({
+          where: { id: created.id },
+          include: {
+            labelFacts: true,
+            categories: true,
+            barcodes: true,
+            batches: true,
+          },
+        });
       },
-      include: { labelFacts: true },
-    });
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
 
     await this.clearCache();
-    await this.enqueueLabelSync(product.id, product.name, product.labelFacts?.version);
+    if (!hasVerifiedLabelInput) {
+      await this.enqueueLabelSync(product.id, product.name, product.labelFacts?.version);
+    }
     return product;
   }
 
@@ -146,16 +271,48 @@ export class ProductService {
       category_ids,
       categoryIds,
       stock_qty,
+      stock,
       manufacturer,
       manufacturerDomain,
+      labelSourceUrl,
+      labelSourceTitle,
       labelFacts,
+      barcodes,
       ...rest
     } = data;
+
+    const hasVerifiedLabelInput = Boolean(
+      labelFacts &&
+      labelSourceUrl &&
+      manufacturerDomain &&
+      (labelFacts.nutritionFacts?.length ||
+        labelFacts.ingredients ||
+        labelFacts.servingSize ||
+        labelFacts.usageInstructions),
+    );
     const catsToConnect = category_ids || categoryIds;
+    const fiscalFieldsChanged = [
+      'ncm',
+      'cest',
+      'cfop',
+      'origin',
+      'csosn',
+      'pisCst',
+      'cofinsCst',
+      'taxableUnit',
+    ].some((field) => Object.hasOwn(rest, field));
     const storedProduct = await prisma.product.findUnique({
       where: { id },
-      select: { name: true, labelFacts: true },
+      select: { name: true, stock: true, controlsBatch: true, labelFacts: true },
     });
+    if (!storedProduct) throw new AppError('Produto não encontrado.', 404);
+    if (
+      rest.controlsBatch !== undefined &&
+      rest.controlsBatch !== storedProduct.controlsBatch &&
+      storedProduct.stock > 0
+    ) {
+      throw new AppError('Zere o estoque antes de alterar o controle por lote.', 422);
+    }
     const storedLabel = storedProduct?.labelFacts;
     const nextName = typeof rest.name === 'string' ? rest.name : (storedProduct?.name ?? '');
     const sourceIdentityChanged =
@@ -165,62 +322,214 @@ export class ProductService {
     const invalidateFacts = sourceIdentityChanged || labelFacts !== undefined || !storedLabel;
     const identityHash = productIdentityHash(nextName);
 
-    const product = await prisma.product.update({
-      where: { id },
-      data: {
-        ...rest,
-        // Só atualiza o estoque se ele for enviado
-        ...(stock_qty !== undefined && { stock: stock_qty }),
-
-        // 👇 AQUI USA 'set' PARA SUBSTITUIR A LISTA DE CATEGORIAS
-        categories: catsToConnect
-          ? { set: catsToConnect.map((catId: string) => ({ id: catId })) }
-          : undefined,
-        ...((invalidateFacts ||
-          manufacturer !== undefined ||
-          manufacturerDomain !== undefined ||
-          labelFacts !== undefined) && {
-          labelFacts: {
-            upsert: {
-              create: {
-                ...labelFacts,
-                manufacturer,
-                manufacturerDomain,
-                status: 'PENDING',
-                exactProductMatch: false,
-                identityHash,
-              },
-              update: {
-                ...(manufacturer !== undefined && { manufacturer }),
-                ...(manufacturerDomain !== undefined && { manufacturerDomain }),
-                ...labelFacts,
-                ...(invalidateFacts && {
-                  status: 'PENDING',
-                  exactProductMatch: false,
+    const product = await prisma.$transaction(async (tx) => {
+      if (barcodes !== undefined) {
+        await tx.productBarcode.deleteMany({ where: { productId: id } });
+        if (barcodes.length > 0) {
+          await tx.productBarcode.createMany({
+            data: barcodes.map((code: string, index: number) => ({
+              productId: id,
+              code,
+              type: gtinType(code)!,
+              isPrimary: index === 0,
+            })),
+          });
+        }
+      }
+      const updated = await tx.product.update({
+        where: { id },
+        data: {
+          ...rest,
+          ...(fiscalFieldsChanged && {
+            fiscalStatus: 'PENDING',
+            fiscalProfile: null,
+            fiscalSource: null,
+            fiscalConfidence: null,
+            fiscalRuleVersion: null,
+            fiscalBlockedReason: null,
+            fiscalReviewedAt: null,
+            fiscalReviewedById: null,
+          }),
+          categories: catsToConnect
+            ? { set: catsToConnect.map((catId: string) => ({ id: catId })) }
+            : undefined,
+          ...((invalidateFacts ||
+            manufacturer !== undefined ||
+            manufacturerDomain !== undefined ||
+            labelFacts !== undefined) && {
+            labelFacts: {
+              upsert: {
+                create: {
+                  ...labelFacts,
+                  manufacturer,
+                  manufacturerDomain,
+                  ...(hasVerifiedLabelInput
+                    ? {
+                        status: 'SOURCE_MATCHED',
+                        exactProductMatch: true,
+                        sourceUrl: labelSourceUrl,
+                        sourceTitle: labelSourceTitle ?? null,
+                        sourceRetrievedAt: new Date(),
+                      }
+                    : {
+                        status: 'PENDING',
+                        exactProductMatch: false,
+                      }),
                   identityHash,
-                  nextSyncAt: null,
-                  lastSyncErrorCode: null,
-                  version: { increment: 1 },
-                }),
+                },
+                update: {
+                  ...(manufacturer !== undefined && { manufacturer }),
+                  ...(manufacturerDomain !== undefined && { manufacturerDomain }),
+                  ...labelFacts,
+                  ...(hasVerifiedLabelInput
+                    ? {
+                        status: 'SOURCE_MATCHED',
+                        exactProductMatch: true,
+                        sourceUrl: labelSourceUrl,
+                        sourceTitle: labelSourceTitle ?? null,
+                        sourceRetrievedAt: new Date(),
+                        identityHash,
+                        nextSyncAt: null,
+                        lastSyncErrorCode: null,
+                      }
+                    : invalidateFacts && {
+                        status: 'PENDING',
+                        exactProductMatch: false,
+                        identityHash,
+                        nextSyncAt: null,
+                        lastSyncErrorCode: null,
+                        version: { increment: 1 },
+                      }),
+                },
               },
             },
-          },
-        }),
-      },
-      include: { labelFacts: true },
+          }),
+        },
+      });
+      return tx.product.findUniqueOrThrow({
+        where: { id: updated.id },
+        include: {
+          labelFacts: true,
+          categories: true,
+          barcodes: true,
+          batches: { where: { currentQuantity: { gt: 0 } }, orderBy: { expirationDate: 'asc' } },
+        },
+      });
     });
 
     await this.clearCache();
-    if (invalidateFacts || storedLabel?.status === 'PENDING') {
+    if (!hasVerifiedLabelInput && (invalidateFacts || storedLabel?.status === 'PENDING')) {
       await this.enqueueLabelSync(product.id, product.name, product.labelFacts?.version);
     }
     return product;
   }
+
+  async classifyFiscal(id: string, input: FiscalClassificationInput, userId: string) {
+    const product = await prisma.product.findFirst({
+      where: { id, deletedAt: null },
+      select: { id: true },
+    });
+    if (!product) throw new AppError('Produto não encontrado.', 404);
+
+    if (input.status === 'PENDING') {
+      await prisma.product.update({
+        where: { id },
+        data: {
+          fiscalStatus: 'PENDING',
+          fiscalProfile: null,
+          fiscalSource: null,
+          fiscalConfidence: null,
+          fiscalRuleVersion: null,
+          fiscalBlockedReason: null,
+          fiscalReviewedAt: null,
+          fiscalReviewedById: null,
+        },
+      });
+    } else if (input.status === 'BLOCKED') {
+      await prisma.product.update({
+        where: { id },
+        data: {
+          fiscalStatus: 'BLOCKED',
+          fiscalBlockedReason: input.blockedReason!,
+          fiscalSource: input.source ?? 'MANUAL',
+          fiscalConfidence: input.confidence ?? null,
+          fiscalRuleVersion: input.ruleVersion ?? null,
+          fiscalReviewedAt: new Date(),
+          fiscalReviewedById: userId,
+        },
+      });
+    } else {
+      const profile = input.profile!;
+      await prisma.product.update({
+        where: { id },
+        data: {
+          ncm: input.ncm!,
+          cest: input.cest ?? null,
+          cfop: input.cfop!,
+          origin: input.origin!,
+          csosn: profile.slice(-3),
+          pisCst: input.pisCst!,
+          cofinsCst: input.cofinsCst!,
+          taxableUnit: input.taxableUnit!,
+          fiscalStatus: input.status,
+          fiscalProfile: profile,
+          fiscalSource: input.source ?? (input.status === 'CONFIRMED' ? 'MANUAL' : 'AUTOMATIC'),
+          fiscalConfidence: input.confidence ?? null,
+          fiscalRuleVersion: input.ruleVersion ?? null,
+          fiscalBlockedReason: null,
+          fiscalReviewedAt: input.status === 'CONFIRMED' ? new Date() : null,
+          fiscalReviewedById: input.status === 'CONFIRMED' ? userId : null,
+        },
+      });
+    }
+
+    await this.clearCache();
+    return this.findOne(id);
+  }
   async findOne(id: string) {
     return prisma.product.findFirst({
       where: { id, deletedAt: null },
-      include: { categories: true, labelFacts: true },
+      include: {
+        categories: true,
+        labelFacts: true,
+        barcodes: { orderBy: [{ isPrimary: 'desc' }, { createdAt: 'asc' }] },
+        batches: { orderBy: { expirationDate: 'asc' } },
+      },
     });
+  }
+  async resolve(code: string) {
+    const barcode = await prisma.productBarcode.findUnique({
+      where: { code },
+      include: {
+        product: {
+          include: {
+            categories: true,
+            labelFacts: true,
+            barcodes: { orderBy: [{ isPrimary: 'desc' }, { createdAt: 'asc' }] },
+            batches: {
+              where: { currentQuantity: { gt: 0 } },
+              orderBy: { expirationDate: 'asc' },
+            },
+          },
+        },
+      },
+    });
+    if (barcode?.product.deletedAt === null) return barcode.product;
+
+    const product = await prisma.product.findFirst({
+      where: { sku: code.trim(), deletedAt: null },
+      include: {
+        categories: true,
+        labelFacts: true,
+        barcodes: { orderBy: [{ isPrimary: 'desc' }, { createdAt: 'asc' }] },
+        batches: {
+          where: { currentQuantity: { gt: 0 } },
+          orderBy: { expirationDate: 'asc' },
+        },
+      },
+    });
+    if (!product) throw new AppError('Nenhum produto encontrado para o código informado.', 404);
+    return product;
   }
   async toggleStatus(id: string, isActive: boolean) {
     const product = await prisma.product.update({
@@ -371,27 +680,42 @@ export class ProductService {
         if (existingProduct) {
           const needsLabelSync =
             !existingProduct.labelFacts || existingProduct.labelFacts.status === 'PENDING';
-          await prisma.product.update({
-            where: { id: existingProduct.id },
-            data: {
-              sku: item.sku,
-              stock: item.stock,
-              isActive: isProductActive,
-              deletedAt: null,
-              price: item.price,
-              ...(item.description !== undefined && { description: item.description }),
-              ...(item.cost !== undefined && { cost_price: item.cost }),
-              ...(categoryConnectIds.length > 0 && { categories: { set: categoryConnectIds } }),
-              ...(!existingProduct.labelFacts && {
-                labelFacts: {
-                  create: {
-                    status: 'PENDING',
-                    identityHash: productIdentityHash(existingProduct.name),
+          await prisma.$transaction(async (tx) => {
+            const canReconcileStock = !existingProduct.controlsBatch;
+            await tx.product.update({
+              where: { id: existingProduct.id },
+              data: {
+                sku: item.sku,
+                ...(canReconcileStock && { stock: item.stock }),
+                isActive: canReconcileStock ? isProductActive : existingProduct.isActive,
+                deletedAt: null,
+                price: item.price,
+                ...(item.description !== undefined && { description: item.description }),
+                ...(item.cost !== undefined && { cost_price: item.cost }),
+                ...(categoryConnectIds.length > 0 && { categories: { set: categoryConnectIds } }),
+                ...(!existingProduct.labelFacts && {
+                  labelFacts: {
+                    create: {
+                      status: 'PENDING',
+                      identityHash: productIdentityHash(existingProduct.name),
+                    },
                   },
+                }),
+                updatedAt: new Date(),
+              },
+            });
+            if (canReconcileStock && existingProduct.stock !== item.stock) {
+              await tx.stockMovement.create({
+                data: {
+                  productId: existingProduct.id,
+                  type: 'ADJUSTMENT',
+                  quantity: Math.abs(item.stock - existingProduct.stock),
+                  previousStock: existingProduct.stock,
+                  newStock: item.stock,
+                  reason: 'Balanço pela importação CLIPP',
                 },
-              }),
-              updatedAt: new Date(),
-            },
+              });
+            }
           });
           if (
             needsLabelSync &&
@@ -405,24 +729,41 @@ export class ProductService {
           }
           relatorio.atualizados++;
         } else {
-          const newProduct = await prisma.product.create({
-            data: {
-              sku: item.sku,
-              name: item.name,
-              slug,
-              price: item.price,
-              description: item.description ?? null,
-              ...(item.cost !== undefined && { cost_price: item.cost }),
-              stock: item.stock,
-              isActive: isProductActive,
-              labelFacts: {
-                create: {
-                  status: 'PENDING',
-                  identityHash: productIdentityHash(item.name),
+          const newProduct = await prisma.$transaction(async (tx) => {
+            const created = await tx.product.create({
+              data: {
+                sku: item.sku,
+                name: item.name,
+                slug,
+                price: item.price,
+                description: item.description ?? null,
+                ...(item.cost !== undefined && { cost_price: item.cost }),
+                stock: item.stock,
+                isActive: isProductActive,
+                labelFacts: {
+                  create: {
+                    status: 'PENDING',
+                    identityHash: productIdentityHash(item.name),
+                  },
                 },
+                ...(categoryConnectIds.length > 0 && {
+                  categories: { connect: categoryConnectIds },
+                }),
               },
-              ...(categoryConnectIds.length > 0 && { categories: { connect: categoryConnectIds } }),
-            },
+            });
+            if (item.stock > 0) {
+              await tx.stockMovement.create({
+                data: {
+                  productId: created.id,
+                  type: 'INITIAL',
+                  quantity: item.stock,
+                  previousStock: 0,
+                  newStock: item.stock,
+                  reason: 'Estoque inicial pela importação CLIPP',
+                },
+              });
+            }
+            return created;
           });
           relatorio.criados++;
 

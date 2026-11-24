@@ -37,7 +37,7 @@ export function orderStockRequirements(items: StockOrderItem[]) {
 export async function decrementOrderStock(
   transaction: Prisma.TransactionClient,
   orderId: string,
-  options: { allowNegative?: boolean } = {},
+  options: { allowNegative?: boolean; userId?: string } = {},
 ) {
   const items = await transaction.orderItem.findMany({
     where: { orderId },
@@ -58,19 +58,101 @@ export async function decrementOrderStock(
   });
 
   for (const requirement of orderStockRequirements(items)) {
-    if (options.allowNegative) {
-      await transaction.product.update({
-        where: { id: requirement.productId },
-        data: { stock: { decrement: requirement.quantity } },
+    const product = await transaction.product.findFirst({
+      where: { id: requirement.productId, deletedAt: null },
+      select: { id: true, stock: true, controlsBatch: true },
+    });
+    if (!product) {
+      throw new AppError(`Produto ${requirement.name} não encontrado.`, 404);
+    }
+
+    if (!options.allowNegative && product.stock < requirement.quantity) {
+      throw new AppError(`Estoque insuficiente para ${requirement.name}.`, 409);
+    }
+
+    const newStock = product.stock - requirement.quantity;
+    const updated = await transaction.product.updateMany({
+      where: { id: product.id, stock: product.stock },
+      data: { stock: newStock },
+    });
+    if (updated.count !== 1) {
+      throw new AppError(`O estoque de ${requirement.name} foi alterado. Tente novamente.`, 409);
+    }
+
+    if (!product.controlsBatch) {
+      await transaction.stockMovement.create({
+        data: {
+          productId: product.id,
+          type: 'OUT',
+          quantity: requirement.quantity,
+          previousStock: product.stock,
+          newStock,
+          reason: `Venda do pedido ${orderId}`,
+          ...(options.userId !== undefined ? { userId: options.userId } : {}),
+        },
       });
       continue;
     }
-    const updated = await transaction.product.updateMany({
-      where: { id: requirement.productId, stock: { gte: requirement.quantity } },
-      data: { stock: { decrement: requirement.quantity } },
+
+    const now = new Date();
+    const batches = await transaction.stockBatch.findMany({
+      where: {
+        productId: product.id,
+        currentQuantity: { gt: 0 },
+        expirationDate: { gt: now },
+      },
+      orderBy: [{ expirationDate: 'asc' }, { receivedAt: 'asc' }],
     });
-    if (updated.count !== 1) {
-      throw new AppError(`Estoque insuficiente para ${requirement.name}.`, 409);
+    const available = batches.reduce((total, batch) => total + batch.currentQuantity, 0);
+    if (!options.allowNegative && available < requirement.quantity) {
+      throw new AppError(`Estoque válido insuficiente para ${requirement.name}.`, 409);
+    }
+
+    let remaining = requirement.quantity;
+    let runningStock = product.stock;
+    for (const batch of batches) {
+      if (remaining === 0) break;
+      const quantity = Math.min(remaining, batch.currentQuantity);
+      const consumed = await transaction.stockBatch.updateMany({
+        where: { id: batch.id, currentQuantity: { gte: quantity } },
+        data: { currentQuantity: { decrement: quantity } },
+      });
+      if (consumed.count !== 1) {
+        throw new AppError(`O lote de ${requirement.name} foi alterado. Tente novamente.`, 409);
+      }
+      const previousStock = runningStock;
+      runningStock -= quantity;
+      await transaction.stockMovement.create({
+        data: {
+          productId: product.id,
+          batchId: batch.id,
+          type: 'OUT',
+          quantity,
+          previousStock,
+          newStock: runningStock,
+          reason: `Venda do pedido ${orderId}`,
+          ...(options.userId !== undefined ? { userId: options.userId } : {}),
+        },
+      });
+      remaining -= quantity;
+    }
+
+    // Pagamentos já aprovados não podem ser descartados. Uma eventual falta física fica
+    // explícita no ledger, sem atribuir a saída a um lote inexistente.
+    if (remaining > 0) {
+      const previousStock = runningStock;
+      runningStock -= remaining;
+      await transaction.stockMovement.create({
+        data: {
+          productId: product.id,
+          type: 'OUT',
+          quantity: remaining,
+          previousStock,
+          newStock: runningStock,
+          reason: `Venda do pedido ${orderId} - saldo sem lote disponível`,
+          ...(options.userId !== undefined ? { userId: options.userId } : {}),
+        },
+      });
     }
   }
 }

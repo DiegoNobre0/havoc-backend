@@ -3,6 +3,7 @@ import { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { PaymentsController } from './payments.controller.js';
 import { createPixSchema, createLinkSchema, idParamSchema } from './payments.schemas.js';
 import { verifyJwt } from '../../shared/middlewares/verify-jwt.js';
+import { authorizeRoles } from '../../shared/middlewares/role.middleware.js';
 
 export async function paymentsRoutes(app: FastifyInstance) {
   const controller = new PaymentsController();
@@ -18,19 +19,20 @@ export async function paymentsRoutes(app: FastifyInstance) {
     controller.webhook.bind(controller),
   );
 
-  // 🔥 Rota pública para teste rápido de impressão (agora como GET)
-  app.get(
-    '/print-test',
-    {
-      schema: { tags: ['Teste'], summary: 'Dispara uma impressão de teste na loja física' },
-    },
-    controller.testPrint.bind(controller),
-  );
   // ==========================================
-  // 🔒 ROTAS PROTEGIDAS (GERAÇÃO E STATUS)
+  // 🔒 ROTAS PROTEGIDAS (GERAÇÃO, STATUS E TESTE DE IMPRESSÃO)
   // ==========================================
   app.register(async (protectedApp) => {
     protectedApp.addHook('onRequest', verifyJwt);
+
+    protectedApp.get(
+      '/print-test',
+      {
+        preHandler: [authorizeRoles(['ADMIN', 'OPERADOR'])],
+        schema: { tags: ['Teste'], summary: 'Dispara uma impressão de teste na loja física' },
+      },
+      controller.testPrint.bind(controller),
+    );
 
     protectedApp.withTypeProvider<ZodTypeProvider>().post(
       '/pix',

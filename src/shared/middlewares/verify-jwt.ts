@@ -10,12 +10,13 @@ export async function verifyJwt(request: FastifyRequest, reply: FastifyReply) {
     // Garante que o usuário ainda está ativo no banco
     const user = await prisma.user.findUnique({
       where: { id: request.user.sub },
-      select: { isActive: true, deletedAt: true },
+      select: { isActive: true, deletedAt: true, role: true },
     });
 
     if (!user || !user.isActive || user.deletedAt) {
       throw new AppError('Usuário inativo ou removido.', 401);
     }
+    request.user.role = user.role;
   } catch (error) {
     if (error instanceof AppError) throw error;
     throw new AppError('Não autorizado. Token ausente, expirado ou inválido.', 401);

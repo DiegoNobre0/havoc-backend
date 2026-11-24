@@ -1,6 +1,6 @@
 import { prisma } from '../../database/prisma.js';
 import { WhatsAppIntegrationService } from '../../integrations/whatsapp/whatsappIntegration.service.js';
-import { redis } from '../../shared/redis/redis.js';
+import { deleteKeysByPattern, redis } from '../../shared/redis/redis.js';
 
 export class ChatbotService {
   private CACHE_PREFIX = 'chatbot:sessions:';
@@ -8,8 +8,7 @@ export class ChatbotService {
 
   // Invalida o cache sempre que o status mudar ou uma nova mensagem for enviada
   private async clearCache() {
-    const keys = await redis.keys(`${this.CACHE_PREFIX}*`);
-    if (keys.length > 0) await redis.del(keys);
+    await deleteKeysByPattern(`${this.CACHE_PREFIX}*`);
   }
 
   // 1. Busca todas as sessões (em TEMPO REAL, sem cache para evitar fantasmas no F5)
@@ -244,7 +243,7 @@ export class ChatbotService {
     const session = await prisma.chatSession.findUnique({ where: { id: sessionId } });
     if (!session) throw new Error('Sessão não encontrada');
 
-    let contentFormatado = '';
+    let contentFormatado: string;
 
     // 1. Identifica o tipo e dispara via WhatsApp Cloud API
     if (mimeType.startsWith('image/')) {

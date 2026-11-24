@@ -9,7 +9,7 @@ type UserRole = 'ADMIN' | 'OPERADOR' | 'VISUALIZADOR';
 
 export function authorizeRoles(allowedRoles: UserRole[]) {
   return async (request: FastifyRequest, reply: FastifyReply) => {
-    const { sub, role } = request.user; // já tipado via fastify-jwt.d.ts
+    const { role } = request.user;
 
     if (!role) {
       throw new AppError('Usuário não autenticado ou permissão não encontrada no token.', 401);

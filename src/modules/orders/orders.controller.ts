@@ -1,4 +1,6 @@
 import { FastifyRequest, FastifyReply } from 'fastify';
+import { OrderStatus } from '@prisma/client';
+import { AppError } from '../../shared/errors/AppError.js';
 import { OrderService } from './orders.service.js';
 
 export class OrderController {
@@ -27,12 +29,13 @@ export class OrderController {
   async updateStatus(req: FastifyRequest, reply: FastifyReply) {
     try {
       const { id } = req.params as { id: string };
-      const { status, note } = req.body as any;
-      
+      const { status, note } = req.body as { status: OrderStatus; note?: string };
+
       const updatedOrder = await this.service.updateStatus(id, status, note);
       return reply.send({ message: 'Status atualizado com sucesso', order: updatedOrder });
     } catch (error: any) {
-      return reply.status(400).send({ error: error.message });
+      const statusCode = error instanceof AppError ? error.statusCode : 400;
+      return reply.status(statusCode).send({ error: error.message });
     }
   }
 }
