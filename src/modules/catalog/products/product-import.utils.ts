@@ -56,16 +56,42 @@ export function productImportFamilyKey(name: string) {
   return tokens.join(' ') || normalizeImportText(name);
 }
 
+const NON_SUPPLEMENT_CATEGORY_REGEX = /\b(?:vestuario|calcados|roupas)\b/i;
+
+const NON_SUPPLEMENT_NAME_REGEX =
+  /\b(?:bermuda|camisa|camiseta|regata|calca|short|shorts|legging|top|conjunto|agasalho|moletom|jaqueta|meia|meias|sapatilha|tenis|chinelo|sacola|bolsa|mochila|necessaire|pochete|luva|luvas|caleira|palmar|mini palma|strap|munhequeira|joelheira|cotoveleira|caneleira|tornozeleira|cinta|cinturao|faixa|bandagem|mini band|hip band|theraband|elastico|corda|cone|chapeu chines|escada|tapete|colchonete|barra de exercicio|barra de exercicios|barra de porta|roda abdominal|hand grip|maxgrip|coqueteleira|coquiteleira|shaker|galao|garrafa|squeeze|copo|caneca|bone|touca|viseira|toalha|porta caps|porta comprimido|chaveiro|adesivo)\b/i;
+
+/** Returns true when a product is apparel, footwear, bag, or gym accessory rather than a supplement. */
+export function isNonSupplementItem(name: string, categories?: string[]): boolean {
+  if (categories?.some((cat) => NON_SUPPLEMENT_CATEGORY_REGEX.test(normalizeImportText(cat)))) {
+    return true;
+  }
+  const norm = normalizeImportText(name);
+  if (!norm) return false;
+  // Pré-treino Bone Crusher e suplemento de fibras Natural Fiber não são acessórios.
+  if (/\bbone\s+crusher\b|\bnatural\s+fiber\b/i.test(norm)) {
+    return false;
+  }
+  if (NON_SUPPLEMENT_NAME_REGEX.test(norm)) {
+    return true;
+  }
+  // "bag" sem peso de suplemento em pó (g/kg) costuma ser bolsa/sacola.
+  if (/\bbag\b/i.test(norm) && !/\b\d+(?:[.,]\d+)?\s*(?:kg|gr|g|lb)\b/i.test(norm)) {
+    return true;
+  }
+  return false;
+}
+
 const BRAND_ALIASES: Array<{ match: RegExp; canonical: string; nameAliases: string[] }> = [
   {
-    match: /^(?:integral\s*medica|integralmedica)/i,
+    match: /^(?:integral\s*medica|integralmedica|integral)$/i,
     canonical: 'Integralmédica',
-    nameAliases: ['integralmedica', 'integral medica'],
+    nameAliases: ['integralmedica', 'integral medica', 'integral'],
   },
   {
-    match: /^max\s*titanium/i,
+    match: /^(?:max\s*titanium|maxtitanium)$/i,
     canonical: 'Max Titanium',
-    nameAliases: ['max titanium', 'mass titanium'],
+    nameAliases: ['max titanium', 'maxtitanium', 'mass titanium', 'max'],
   },
   {
     match: /^black\s*skull/i,
@@ -78,13 +104,17 @@ const BRAND_ALIASES: Array<{ match: RegExp; canonical: string; nameAliases: stri
   { match: /^nutrata/i, canonical: 'Nutrata', nameAliases: ['nutrata'] },
   { match: /^naturovos/i, canonical: 'Naturovos', nameAliases: ['naturovos'] },
   { match: /^under\s*labz/i, canonical: 'Under Labz', nameAliases: ['under labz', 'under'] },
-  { match: /^dux/i, canonical: 'Dux Nutrition', nameAliases: ['dux'] },
+  { match: /^dux/i, canonical: 'Dux Nutrition', nameAliases: ['dux nutrition', 'dux'] },
   { match: /^probiotica/i, canonical: 'Probiótica', nameAliases: ['probiotica'] },
   { match: /^universal/i, canonical: 'Universal', nameAliases: ['universal'] },
   { match: /^darkness/i, canonical: 'Darkness', nameAliases: ['darkness'] },
   { match: /^(?:ftw|fitoway)/i, canonical: 'FTW', nameAliases: ['ftw', 'fitoway'] },
   { match: /^growth/i, canonical: 'Growth', nameAliases: ['growth'] },
-  { match: /^optimum/i, canonical: 'Optimum Nutrition', nameAliases: ['optimum'] },
+  {
+    match: /^(?:optimum(?:\s*nutrition)?|on)$/i,
+    canonical: 'Optimum Nutrition',
+    nameAliases: ['optimum nutrition', 'optimum', 'on'],
+  },
   { match: /^soldiers/i, canonical: 'Soldiers Nutrition', nameAliases: ['soldiers'] },
   { match: /^3vs/i, canonical: '3VS', nameAliases: ['3vs'] },
   { match: /^body\s*action/i, canonical: 'Bodyaction', nameAliases: ['bodyaction', 'body action'] },
@@ -97,6 +127,22 @@ const BRAND_ALIASES: Array<{ match: RegExp; canonical: string; nameAliases: stri
   },
   { match: /^dr\.?\s*peanut/i, canonical: 'Dr. Peanut', nameAliases: ['dr peanut', 'dr. peanut'] },
   { match: /^over\s*run|overruam/i, canonical: 'Overrun', nameAliases: ['overrun', 'overruam'] },
+  { match: /^nc(?:\s*extreme)?$/i, canonical: 'NC Extreme', nameAliases: ['nc extreme', 'nc'] },
+  { match: /^hidro(?:light)?$/i, canonical: 'Hidrolight', nameAliases: ['hidrolight', 'hidro'] },
+  {
+    match: /^nutrition\s*(?:'?all|39(?:\s*all)?)/i,
+    canonical: "Nutrition'all",
+    nameAliases: ['nutritionall', 'nutrition all', 'nutrition 39 all', 'nutrition 39'],
+  },
+  {
+    match: /^acte(?:\s*sports)?$/i,
+    canonical: 'Acte Sports',
+    nameAliases: ['acte sports', 'acte'],
+  },
+  { match: /^fiber(?:\s*oficial)?$/i, canonical: 'Fiber', nameAliases: ['fiber'] },
+  { match: /^mith(?:\s*oficial)?$/i, canonical: 'Mith', nameAliases: ['mith'] },
+  { match: /^nutrify$/i, canonical: 'Nutrify', nameAliases: ['nutrify'] },
+  { match: /^kestal$/i, canonical: 'Kestal', nameAliases: ['kestal'] },
 ];
 
 export function canonicalizeBrand(rawBrand: string | null | undefined): string | null {
@@ -132,14 +178,33 @@ export function brandAppearsInName(name: string, brand: string): boolean {
   });
 }
 
+/** Collapses adjacent duplicate brand, weight, and packaging tokens in a product name. */
+export function cleanProductNameArtifacts(rawName: string): string {
+  return rawName
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/\s+amp\s+/gi, ' & ')
+    .replace(/(?:^|\s)MAX(?:TITANIUM)?\s+MAX\s+TITANIUM(?=$|\s)/gi, ' MAX TITANIUM')
+    .replace(/(?:^|\s)BODY\s+BODYACTION(?=$|\s)/gi, ' BODYACTION')
+    .replace(
+      /(?:^|\s)INTEGRAL(?:\s+MEDICA|MEDICA)?\s+INTEGRALM[EÉ]DICA(?=$|\s)/gi,
+      ' INTEGRALMÉDICA',
+    )
+    .replace(/(?:^|\s)NC\s+NC\s+EXTREME(?=$|\s)/gi, ' NC EXTREME')
+    .replace(/(?:^|\s)HIDRO\s+HIDROLIGHT(?=$|\s)/gi, ' HIDROLIGHT')
+    .replace(/(?:^|\s)UNDER\s+UNDER\s+LABZ(?=$|\s)/gi, ' UNDER LABZ')
+    .replace(/(?:^|\s)DUX\s+DUX\s+NUTRITION(?=$|\s)/gi, ' DUX NUTRITION')
+    .replace(/(?:^|\s)(\d+(?:[.,]\d+)?(?:G|GR|KG|ML|CAPS))\s+\1(?=$|\s)/gi, ' $1')
+    .replace(/(?:^|\s)(POTE|REFIL|SACH[EÊ])\s+\1(?=$|\s)/gi, ' $1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function ensureBrandInProductName(
   rawName: string,
   rawBrand: string | null | undefined,
 ): { name: string; brand: string | null } {
-  const dedupedName = rawName
-    .replace(/\s+/g, ' ')
-    .trim()
-    .replace(/\s+(POTE|REFIL|SACH[EÊ])\s+\1$/i, ' $1');
+  const dedupedName = cleanProductNameArtifacts(rawName);
 
   const brand = canonicalizeBrand(rawBrand);
   if (!brand || brandAppearsInName(dedupedName, brand)) {
@@ -150,11 +215,13 @@ export function ensureBrandInProductName(
   const trailingPackMatch = dedupedName.match(/^(.*?)\s+(POTE|REFIL|SACH[EÊ])$/i);
   if (trailingPackMatch) {
     return {
-      name: `${trailingPackMatch[1]!.trim()} ${brandTag} ${trailingPackMatch[2]!.toUpperCase()}`,
+      name: cleanProductNameArtifacts(
+        `${trailingPackMatch[1]!.trim()} ${brandTag} ${trailingPackMatch[2]!.toUpperCase()}`,
+      ),
       brand,
     };
   }
-  return { name: `${dedupedName} ${brandTag}`, brand };
+  return { name: cleanProductNameArtifacts(`${dedupedName} ${brandTag}`), brand };
 }
 
 const FLAVOR_PHRASES: Array<{ regex: RegExp; label: string }> = [
@@ -199,6 +266,33 @@ export function extractSizeAndFlavorFromName(rawName: string): {
   flavor: string | null;
 } {
   const cleaned = rawName.replace(/\s+/g, ' ').trim();
+
+  if (isNonSupplementItem(cleaned)) {
+    let sizeLabel: string | null = null;
+    const volumeMatch = cleaned.match(/\b(\d+(?:[.,]\d+)?)\s*(ml|l)\b/i);
+    const shoeRangeMatch = cleaned.match(
+      /\b((?:3[3-9]|4[0-6])(?:\/(?:3[3-9]|4[0-6])){1,2}|(?:3[3-9]|4[0-6])\s+(?:3[4-9]|4[0-6]))\b/,
+    );
+    const letterSizeMatch = cleaned.match(/\b(PP|P\/M|G\/GG|XGG|XG|GG|P|M|G|ÚNICO|UNICO)\b/i);
+    const singleShoeMatch =
+      /\b(?:t[eê]nis|sapatilha|meia|meias|chinelo)\b/i.test(cleaned) &&
+      cleaned.match(/\b(3[4-9]|4[0-6])\b(?![\d/])/);
+
+    if (volumeMatch) {
+      const qty = volumeMatch[1]!.replace(',', '.');
+      const unit = volumeMatch[2]!.toLowerCase() === 'l' ? 'L' : 'ml';
+      sizeLabel = `${qty}${unit}`;
+    } else if (shoeRangeMatch) {
+      sizeLabel = shoeRangeMatch[1]!.replace(/\s+/g, '/');
+    } else if (singleShoeMatch) {
+      sizeLabel = singleShoeMatch[1]!;
+    } else if (letterSizeMatch) {
+      const token = letterSizeMatch[1]!.toUpperCase();
+      sizeLabel = token === 'UNICO' ? 'Único' : token;
+    }
+
+    return { sizeLabel, flavor: null };
+  }
 
   let sizeLabel: string | null = null;
   const sizeMatch = cleaned.match(

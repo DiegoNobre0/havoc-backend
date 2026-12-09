@@ -1,3 +1,4 @@
+import { isNonSupplementItem } from './product-import.utils.js';
 import { gtinType } from './stock.utils.js';
 
 export type ClippInventoryFiscal = {
@@ -27,38 +28,70 @@ export type ClippInventoryItem = {
 
 export type ImportedPackaging = 'POTE' | 'REFIL' | 'SACHE';
 
+const UNIT_OR_SNACK_FORMAT_REGEX =
+  /(?:\d+\s*(?:c[aá]ps(?:ulas)?|comp(?:rimidos)?|tabs?|tabletes?|tablets?|gomas|gummies|ml|l|gotas)\b|\b(?:c[aá]ps(?:ulas)?|comprimidos|tabletes|tablets|barra|barrinha|crisp\s*bar|protein\s*bar|wafer|cookie|brownie|pipoca|pa[cç]oca|energel|gel\s+energ|shot|lata)\b)/i;
+
+function isLargePowderWeight(name: string): boolean {
+  if (/\b\d+(?:[.,]\d+)?\s*kg\b/i.test(name)) return true;
+  const gramMatch = name.match(/\b(\d+(?:[.,]\d+)?)\s*(?:gr|g)\b/i);
+  if (!gramMatch) return false;
+  const grams = Number(gramMatch[1]!.replace(',', '.'));
+  return Number.isFinite(grams) && grams >= 150;
+}
+
 export function formatImportedProductNameAndPackaging(
   rawName: string,
   hints?: { packaging?: string | null; description?: string | null },
 ): { name: string; packaging: ImportedPackaging | null } {
   const baseName = rawName.replace(/\s+/g, ' ').trim();
-  const combined =
-    `${baseName} ${hints?.packaging ?? ''} ${hints?.description ?? ''}`.toLowerCase();
 
+  if (isNonSupplementItem(baseName)) {
+    const cleanedName = baseName.replace(/\s+(?:POTE|REFIL|SACH[EÊ])$/i, '').trim();
+    return { name: cleanedName, packaging: null };
+  }
+
+  if (UNIT_OR_SNACK_FORMAT_REGEX.test(baseName)) {
+    if (/\bsach[eê]\b/i.test(baseName)) {
+      return { name: baseName, packaging: 'SACHE' };
+    }
+    if (/\brefil\b/i.test(baseName)) {
+      return { name: baseName, packaging: 'REFIL' };
+    }
+    return { name: baseName, packaging: null };
+  }
+
+  const largePowder = isLargePowderWeight(baseName);
   let packaging: ImportedPackaging | null = null;
+
   if (
     hints?.packaging === 'REFIL' ||
-    /\b(?:refil|refill|pacote|pouch|bag|stand[\s-]?up|zip\s*lock)\b/i.test(combined)
+    /\b(?:refil|refill|pacote|pouch|stand[\s-]?up|zip\s*lock)\b/i.test(baseName)
   ) {
     packaging = 'REFIL';
   } else if (
-    hints?.packaging === 'SACHE' ||
-    /\b(?:sache|sachê|dose\s*unica|dose\s*única|single\s*dose)\b/i.test(combined)
+    /\b(?:sach[eê]s?|dose\s*[uú]nica|single\s*dose)\b/i.test(baseName) ||
+    (!largePowder && hints?.packaging === 'SACHE')
   ) {
     packaging = 'SACHE';
-  } else if (hints?.packaging === 'POTE' || /\b(?:pote|frasco|jar|lata|tubo)\b/i.test(combined)) {
+  } else if (
+    hints?.packaging === 'POTE' ||
+    /\b(?:pote|frasco|jar|lata|tubo)\b/i.test(baseName) ||
+    (largePowder &&
+      hints?.packaging === 'SACHE' &&
+      !/\b(?:display|cx|caixa|sach[eê])\b/i.test(baseName))
+  ) {
     packaging = 'POTE';
   }
 
   let formattedName = baseName;
   if (packaging === 'REFIL' && !/(?:^|\s)refil(?=$|\s)/i.test(formattedName)) {
     formattedName = `${formattedName} REFIL`;
-  } else if (packaging === 'SACHE' && !/(?:^|\s)sach[eê](?=$|\s)/i.test(formattedName)) {
+  } else if (packaging === 'SACHE' && !/(?:^|\s)sach[eê]s?(?=$|\s)/i.test(formattedName)) {
     formattedName = `${formattedName} SACHÊ`;
   } else if (
     packaging === 'POTE' &&
-    hints?.packaging === 'POTE' &&
-    !/(?:^|\s)(?:pote|frasco|lata|tubo|refil|sach[eê]|caps|c[aá]psulas?|barra|dose|coqueteleira)(?=$|\s)/i.test(
+    (hints?.packaging === 'POTE' || (largePowder && hints?.packaging === 'SACHE')) &&
+    !/(?:^|\s)(?:pote|frasco|lata|tubo|refil|sach[eê]s?|caps|c[aá]psulas?|barra|dose|coqueteleira)(?=$|\s)/i.test(
       formattedName,
     )
   ) {

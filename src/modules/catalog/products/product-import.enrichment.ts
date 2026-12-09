@@ -4,7 +4,7 @@ import { zodResponseFormat } from 'openai/helpers/zod';
 import { z } from 'zod';
 import { redis } from '../../../shared/redis/redis.js';
 import { logger } from '../../../shared/logger.js';
-import { productImportFamilyKey } from './product-import.utils.js';
+import { isNonSupplementItem, productImportFamilyKey } from './product-import.utils.js';
 
 type ImportProduct = { sku: string; name: string };
 type SearchResult = { title?: unknown; link?: unknown; snippet?: unknown };
@@ -35,7 +35,12 @@ async function searchProduct(name: string) {
       const response = await fetch('https://google.serper.dev/search', {
         method: 'POST',
         headers: { 'X-API-KEY': apiKey, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ q: `${name} suplemento fabricante`, gl: 'br', hl: 'pt-br', num: 4 }),
+        body: JSON.stringify({
+          q: isNonSupplementItem(name) ? `${name} fitness` : `${name} suplemento fabricante`,
+          gl: 'br',
+          hl: 'pt-br',
+          num: 4,
+        }),
         signal: AbortSignal.timeout(10_000),
       });
       if (!response.ok) {
@@ -89,7 +94,7 @@ async function mapConcurrent<T, R>(
 }
 
 function cacheKey(familyKey: string) {
-  return `catalog:pdf-import:enrichment:v2:${crypto.createHash('sha256').update(familyKey).digest('hex')}`;
+  return `catalog:pdf-import:enrichment:v3:${crypto.createHash('sha256').update(familyKey).digest('hex')}`;
 }
 
 export async function enrichImportedProducts(
@@ -161,13 +166,17 @@ export async function enrichImportedProducts(
           response_format: zodResponseFormat(enrichmentSchema, 'pdf_product_enrichment'),
         });
         for (const enrichment of completion.choices[0]?.message.parsed?.products ?? []) {
-          if (!batch.some((item) => item.familyKey === enrichment.familyKey)) continue;
-          byFamily.set(enrichment.familyKey, enrichment);
-          if (enrichment.confidence !== 'low') {
+          const matchedBatchItem = batch.find((item) => item.familyKey === enrichment.familyKey);
+          if (!matchedBatchItem) continue;
+          const sanitizedEnrichment = isNonSupplementItem(matchedBatchItem.representative)
+            ? { ...enrichment, packaging: null }
+            : enrichment;
+          byFamily.set(sanitizedEnrichment.familyKey, sanitizedEnrichment);
+          if (sanitizedEnrichment.confidence !== 'low') {
             await redis
               .set(
-                cacheKey(enrichment.familyKey),
-                JSON.stringify(enrichment),
+                cacheKey(sanitizedEnrichment.familyKey),
+                JSON.stringify(sanitizedEnrichment),
                 'EX',
                 30 * 24 * 60 * 60,
               )

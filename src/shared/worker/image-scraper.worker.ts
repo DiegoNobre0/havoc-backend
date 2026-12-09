@@ -1,6 +1,7 @@
 import { Worker, Queue, UnrecoverableError } from 'bullmq';
 import { prisma } from '../../database/prisma.js';
 import { redis } from '../redis/redis.js';
+import { isNonSupplementItem } from '../../modules/catalog/products/product-import.utils.js';
 import { StorageService } from '../services/storage.service.js';
 
 const SERPER_API_KEY = process.env.SERPER_API_KEY;
@@ -84,9 +85,13 @@ export const imageScraperWorker = new Worker(
         const serperKey = process.env.SERPER_API_KEY?.trim() || SERPER_API_KEY;
         if (!serperKey) throw new UnrecoverableError('SERPER_API_KEY não configurada no .env');
 
-        const searchQuery = /\b(?:refil|sach[eê]|pote)\b/i.test(productName)
-          ? `${productName} suplemento fundo branco`
-          : `${productName} suplemento pote fundo branco`;
+        const searchQuery = isNonSupplementItem(productName)
+          ? `${productName} produto fundo branco`
+          : /\b(?:refil|sach[eê]|pote|c[aá]ps(?:ulas)?|comp(?:rimidos)?|barra|barrinha|wafer|cookie|ml)\b/i.test(
+                productName,
+              )
+            ? `${productName} suplemento fundo branco`
+            : `${productName} suplemento pote fundo branco`;
 
         const serperResponse = await fetch('https://google.serper.dev/images', {
           method: 'POST',

@@ -10,6 +10,7 @@ import {
   canonicalizeBrand,
   ensureBrandInProductName,
   extractSizeAndFlavorFromName,
+  isNonSupplementItem,
   productImportFamilyKey,
 } from '../src/modules/catalog/products/product-import.utils.js';
 
@@ -219,4 +220,94 @@ test('canonicalizeBrand rejects literal null/undefined placeholders without inje
     name: 'WHEY BEST GOURMET 900G POTE',
     brand: null,
   });
+});
+
+test('isNonSupplementItem detects apparel, footwear, bags and gym gear while excluding Bone Crusher', () => {
+  assert.equal(isNonSupplementItem('bermuda treino'), true);
+  assert.equal(isNonSupplementItem('calça de treino'), true);
+  assert.equal(isNonSupplementItem('SACOLA FIBER PRETA'), true);
+  assert.equal(isNonSupplementItem('MINI PALMA PRETO G HIDROLIGHT'), true);
+  assert.equal(isNonSupplementItem('TÊNIS FIBER FLY BLACK WHITE RECOVERY VERSÃO 3 39'), true);
+  assert.equal(isNonSupplementItem('BONE HAVOC'), true);
+  assert.equal(isNonSupplementItem('BONE CRUSHER 300G BLACK SKULL'), false);
+  assert.equal(isNonSupplementItem('100% WHEY 900G'), false);
+});
+
+test('formatImportedProductNameAndPackaging never appends POTE or SACHÊ to apparel, capsules or 900g wheys', () => {
+  assert.deepEqual(
+    formatImportedProductNameAndPackaging('bermuda treino', {
+      packaging: 'POTE',
+      description: 'Bermuda para treino em pote.',
+    }),
+    { name: 'bermuda treino', packaging: null },
+  );
+
+  assert.deepEqual(
+    formatImportedProductNameAndPackaging('SACOLA FIBER PRETA', {
+      packaging: 'POTE',
+      description: 'Suplemento em pó',
+    }),
+    { name: 'SACOLA FIBER PRETA', packaging: null },
+  );
+
+  assert.deepEqual(
+    formatImportedProductNameAndPackaging('OMEGA 3 60 CAPS', {
+      packaging: 'SACHE',
+      description: 'Consumir em uma única dose diária.',
+    }),
+    { name: 'OMEGA 3 60 CAPS', packaging: null },
+  );
+
+  assert.deepEqual(
+    formatImportedProductNameAndPackaging('ISO HYDRO WHEY CRUSH 900G CHOCOBEAR', {
+      packaging: 'SACHE',
+      description: 'Dose única diária de proteína.',
+    }),
+    { name: 'ISO HYDRO WHEY CRUSH 900G CHOCOBEAR POTE', packaging: 'POTE' },
+  );
+});
+
+test('ensureBrandInProductName avoids duplicating short/abbreviated brand tokens', () => {
+  assert.deepEqual(ensureBrandInProductName('100 WHEY CHOCOLATE MAX', 'Max Titanium'), {
+    name: '100 WHEY CHOCOLATE MAX',
+    brand: 'Max Titanium',
+  });
+  assert.deepEqual(ensureBrandInProductName('100 WHEY MAX MAX TITANIUM', 'Max Titanium'), {
+    name: '100 WHEY MAX TITANIUM',
+    brand: 'Max Titanium',
+  });
+  assert.deepEqual(ensureBrandInProductName('CREATINE 500g MAXTITANIUM MAX TITANIUM', 'Max Titanium'), {
+    name: 'CREATINE 500g MAX TITANIUM',
+    brand: 'Max Titanium',
+  });
+  assert.deepEqual(ensureBrandInProductName('CREATINA INTEGRAL INTEGRALMÉDICA', 'Integralmédica'), {
+    name: 'CREATINA INTEGRALMÉDICA',
+    brand: 'Integralmédica',
+  });
+  assert.deepEqual(ensureBrandInProductName('LUVA CALEIRA NC NC EXTREME', 'NC Extreme'), {
+    name: 'LUVA CALEIRA NC EXTREME',
+    brand: 'NC Extreme',
+  });
+  assert.deepEqual(ensureBrandInProductName('COTOVELEIRA M HIDRO HIDROLIGHT', 'Hidrolight'), {
+    name: 'COTOVELEIRA M HIDROLIGHT',
+    brand: 'Hidrolight',
+  });
+});
+
+test('extractSizeAndFlavorFromName extracts apparel/shoe sizes with null flavor on non-supplements', () => {
+  assert.deepEqual(extractSizeAndFlavorFromName('MINI PALMA PRETO G HIDROLIGHT'), {
+    sizeLabel: 'G',
+    flavor: null,
+  });
+  assert.deepEqual(extractSizeAndFlavorFromName('SAPATILHA FIBER MULTISPORTS ALL BLUE 41 42'), {
+    sizeLabel: '41/42',
+    flavor: null,
+  });
+  assert.deepEqual(
+    extractSizeAndFlavorFromName('TÊNIS FIBER FLY BLACK WHITE RECOVERY VERSÃO 3 39'),
+    {
+      sizeLabel: '39',
+      flavor: null,
+    },
+  );
 });
