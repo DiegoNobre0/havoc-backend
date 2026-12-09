@@ -4,6 +4,7 @@ import { after, afterEach, test } from 'node:test';
 import { WhatsAppWebhookService } from '../src/modules/whatsappWebhook/whatsAppWebhook.service.js';
 import { createCheckoutToken, isValidCheckoutToken } from '../src/shared/checkout-token.js';
 import { resolveCorsOrigin } from '../src/shared/cors.js';
+import { canOperatorAccess } from '../src/shared/middlewares/operator-access.js';
 import { deleteKeysByPattern, redis, type ScanDeleteRedisClient } from '../src/shared/redis/redis.js';
 import { isValidPrintBotToken } from '../src/shared/socket/socket.js';
 import { whatsappQueue } from '../src/shared/worker/whatsapp.queue.js';
@@ -144,4 +145,33 @@ test('deleteKeysByPattern percorre todos os cursores via SCAN e usa UNLINK sem c
     ['catalog:products:p1', 'catalog:products:p2'],
     ['catalog:products:p3'],
   ]);
+});
+
+test('canOperatorAccess libera apenas PDV, Kanban, Atendimento e auxiliares necessários e bloqueia rotas administrativas', () => {
+  // Auxiliares e operação permitidos ao operador
+  assert.equal(canOperatorAccess('GET', '/users/me'), true);
+  assert.equal(canOperatorAccess('GET', '/catalog/products'), true);
+  assert.equal(canOperatorAccess('GET', '/catalog/products/resolve/:code'), true);
+  assert.equal(canOperatorAccess('GET', '/catalog/kits'), true);
+  assert.equal(canOperatorAccess('GET', '/customers/lookup'), true);
+  assert.equal(canOperatorAccess('GET', '/pos/session/current'), true);
+  assert.equal(canOperatorAccess('GET', '/pos/shipping-rules'), true);
+  assert.equal(canOperatorAccess('POST', '/pos/sales'), true);
+  assert.equal(canOperatorAccess('GET', '/orders'), true);
+  assert.equal(canOperatorAccess('PATCH', '/orders/:id/status'), true);
+  assert.equal(canOperatorAccess('GET', '/chatbot/sessions'), true);
+  assert.equal(canOperatorAccess('POST', '/fiscal/orders/:orderId/issue'), true);
+
+  // Rotas bloqueadas reportadas no QA-01 + admin
+  assert.equal(canOperatorAccess('GET', '/dashboard/summary'), false);
+  assert.equal(canOperatorAccess('GET', '/customers'), false);
+  assert.equal(canOperatorAccess('GET', '/customers/:id'), false);
+  assert.equal(canOperatorAccess('GET', '/users'), false);
+  assert.equal(canOperatorAccess('GET', '/pos/sessions'), false);
+  assert.equal(canOperatorAccess('GET', '/fiscal/documents'), false);
+  assert.equal(canOperatorAccess('GET', '/fiscal/summary'), false);
+  assert.equal(canOperatorAccess('GET', '/fiscal/settings'), false);
+  assert.equal(canOperatorAccess('POST', '/fiscal/orders/:orderId/cancel'), false);
+  assert.equal(canOperatorAccess('GET', '/exchanges'), false);
+  assert.equal(canOperatorAccess('GET', '/payment-fees'), false);
 });

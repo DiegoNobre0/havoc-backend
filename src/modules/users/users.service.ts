@@ -16,7 +16,7 @@ export class UsersService {
         lastLoginAt: true,
         createdAt: true,
       },
-      orderBy: { createdAt: 'desc' }
+      orderBy: { createdAt: 'desc' },
     });
   }
 
@@ -26,7 +26,7 @@ export class UsersService {
     });
 
     if (userExists) {
-      throw new AppError('Este e-mail já está em uso.', 409);
+      throw new AppError('Este login já está em uso.', 409);
     }
 
     const hashedPassword = await hash(password, 12);
@@ -65,7 +65,7 @@ export class UsersService {
 
     if (data.email && data.email !== user.email) {
       const emailExists = await prisma.user.findUnique({ where: { email: data.email } });
-      if (emailExists) throw new AppError('Este e-mail já está em uso.', 409);
+      if (emailExists) throw new AppError('Este login já está em uso.', 409);
     }
 
     const updateData: any = { ...data };

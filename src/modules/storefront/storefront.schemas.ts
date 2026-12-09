@@ -46,6 +46,7 @@ export const checkoutBodySchema = z
         .optional()
         .transform((email) => email || undefined),
       notes: z.string().trim().optional(),
+      saveData: z.boolean().optional().default(false),
     }),
     items: z
       .array(
@@ -92,6 +93,11 @@ export const checkoutBodySchema = z
 
 export const checkoutHeadersSchema = z.object({
   'idempotency-key': z.string().trim().min(8).max(128),
+});
+
+export const storefrontCustomerLookupBodySchema = z.object({
+  phone: z.string().trim().min(10),
+  cpf: z.string().trim().min(11),
 });
 
 export const checkoutStatusParamsSchema = z.object({ orderId: z.string().uuid() });
@@ -141,6 +147,7 @@ export const publicProductLabelSchema = z.object({
 });
 
 export type CatalogQuery = z.infer<typeof catalogQuerySchema>;
+export type StorefrontCustomerLookupBody = z.infer<typeof storefrontCustomerLookupBodySchema>;
 export type CatalogItemParams = z.infer<typeof catalogItemParamsSchema>;
 export type BestSellersQuery = z.infer<typeof bestSellersQuerySchema>;
 export type CheckoutBody = z.infer<typeof checkoutBodySchema>;

@@ -76,6 +76,27 @@ test('builds real-time order and print payloads with the correct payment state',
   assert.equal(print.pagamento, 'DINHEIRO');
   assert.equal(print.endereco, '>>> RETIRADA BALCÃO <<<');
   assert.deepEqual(print.itens, ['2x Creatina 300g', '1x Kit Massa']);
+  assert.equal(print.tipoEntrega, 'PICKUP');
+  assert.equal(print.frete, 0);
+
+  const delivery = orderPrintEvent(
+    {
+      ...order,
+      deliveryMethod: 'DELIVERY',
+      deliveryAddress: 'Rua A, 10 - Gleba A',
+      customerCpf: '52998224725',
+      subtotal: '141.90',
+      shippingCost: '8.00',
+      discount: '0.00',
+      total: '149.90',
+    },
+    { paid: true, method: 'PIX' },
+  );
+  assert.equal(delivery.tipoEntrega, 'DELIVERY');
+  assert.equal(delivery.endereco, 'Rua A, 10 - Gleba A');
+  assert.equal(delivery.frete, 8);
+  assert.equal(delivery.subtotal, 141.9);
+  assert.equal(delivery.cpfCnpj, '52998224725');
 });
 
 test('keeps approved WhatsApp template names in code', () => {

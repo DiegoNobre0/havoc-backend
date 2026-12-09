@@ -215,6 +215,7 @@ model User {
   closedCashSessions     CashSession[]           @relation("CashSessionClosedBy")
   cashMovements          CashMovement[]
   fiscalIssuanceAttempts FiscalIssuanceAttempt[]
+  exchanges              ProductExchange[]
 
   @@index([email])
   @@index([deletedAt])
@@ -289,8 +290,10 @@ model Product {
   stockMovements StockMovement[]
   fiscalEvidence ProductFiscalEvidence[]
 
-  kitItems   KitItem[]
-  orderItems OrderItem[]
+  kitItems                   KitItem[]
+  orderItems                 OrderItem[]
+  exchangeReturnedItems      ProductExchangeReturnedItem[]
+  exchangeReplacementItems   ProductExchangeReplacementItem[]
 
   @@index([slug])
   @@index([deletedAt])
@@ -474,6 +477,37 @@ model KitItem {
 }
 
 // ============================================================
+// CLIENTES
+// ============================================================
+model Customer {
+  id                String    @id @default(uuid())
+  name              String
+  phone             String?   @unique
+  cpf               String?   @unique
+  email             String?
+  street            String?
+  number            String?
+  complement        String?
+  neighborhood      String?
+  city              String?
+  state             String?
+  reference         String?
+  notes             String?   @db.Text
+  storefrontConsent Boolean   @default(false)
+  storeCredit       Decimal   @default(0) @db.Decimal(10, 2)
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+  deletedAt         DateTime?
+
+  orders    Order[]
+  exchanges ProductExchange[]
+
+  @@index([name])
+  @@index([deletedAt])
+  @@map("customers")
+}
+
+// ============================================================
 // PEDIDOS
 // ============================================================
 model Order {
@@ -490,10 +524,12 @@ model Order {
   deliveryMethod  DeliveryMethod?
   paymentMethod   CheckoutPaymentMethod?
 
-  subtotal     Decimal   @db.Decimal(10, 2)
-  shippingCost Decimal   @default(0) @db.Decimal(10, 2)
-  discount     Decimal   @default(0) @db.Decimal(10, 2)
-  total        Decimal   @db.Decimal(10, 2)
+  subtotal        Decimal   @db.Decimal(10, 2)
+  shippingCost    Decimal   @default(0) @db.Decimal(10, 2)
+  discount        Decimal   @default(0) @db.Decimal(10, 2)
+  total           Decimal   @db.Decimal(10, 2)
+  paymentFeeTotal Decimal   @default(0) @db.Decimal(10, 2)
+  netTotal        Decimal   @default(0) @db.Decimal(10, 2)
   notes        String?
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
@@ -510,17 +546,22 @@ model Order {
   shippingRuleId String?
   shippingRule   ShippingRule? @relation(fields: [shippingRuleId], references: [id])
 
+  customerId String?
+  customer   Customer? @relation(fields: [customerId], references: [id], onDelete: SetNull)
+
   items          OrderItem[]
   payment        Payment?
   posPayments    PosPayment[]
   cashMovements  CashMovement[]
   statusHistory  OrderStatusHistory[]
   fiscalDocument FiscalDocument?
+  exchanges      ProductExchange[]
 
   @@index([userId])
   @@index([status])
   @@index([code])
   @@index([customerPhone]) // Bom para buscas rápidas
+  @@index([customerId])
   @@index([createdAt])
   @@index([cashSessionId])
   @@index([channel])
@@ -620,9 +661,11 @@ model CashSession {
   status          CashSessionStatus @default(OPEN)
   openingBalance  Decimal           @db.Decimal(10, 2)
   expectedBalance Decimal?          @db.Decimal(10, 2)
-  countedBalance  Decimal?          @db.Decimal(10, 2)
-  difference      Decimal?          @db.Decimal(10, 2)
-  openedAt        DateTime          @default(now())
+  countedBalance    Decimal?          @db.Decimal(10, 2)
+  difference        Decimal?          @db.Decimal(10, 2)
+  countedBreakdown  Json?
+  paymentConference Json?
+  openedAt          DateTime          @default(now())
   closedAt        DateTime?
   notes           String?
   openedById      String
@@ -632,6 +675,7 @@ model CashSession {
   closedBy  User?          @relation("CashSessionClosedBy", fields: [closedById], references: [id])
   orders    Order[]
   movements CashMovement[]
+  exchanges ProductExchange[]
 
   @@index([status, openedAt])
   @@index([openedById])
@@ -671,6 +715,9 @@ model PosPayment {
   changeAmount      Decimal          @default(0) @db.Decimal(10, 2)
   installments      Int              @default(1)
   authorizationCode String?
+  feePercent        Decimal          @default(0) @db.Decimal(6, 4)
+  feeAmount         Decimal          @default(0) @db.Decimal(10, 2)
+  netAmount         Decimal          @default(0) @db.Decimal(10, 2)
   createdAt         DateTime         @default(now())
 
   order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
@@ -678,6 +725,23 @@ model PosPayment {
   @@index([orderId])
   @@index([method, createdAt])
   @@map("pos_payments")
+}
+
+model PaymentFeeRule {
+  id           String           @id @default(uuid())
+  channel      OrderChannel     @default(POS)
+  method       PosPaymentMethod
+  installments Int              @default(1)
+  feePercent   Decimal          @default(0) @db.Decimal(6, 4)
+  fixedFee     Decimal          @default(0) @db.Decimal(10, 2)
+  label        String?
+  isActive     Boolean          @default(true)
+  createdAt    DateTime         @default(now())
+  updatedAt    DateTime         @updatedAt
+
+  @@unique([channel, method, installments])
+  @@index([channel, method, isActive])
+  @@map("payment_fee_rules")
 }
 
 model OrderItem {
@@ -708,6 +772,8 @@ model OrderItem {
 
   kitId String?
   kit   Kit?    @relation(fields: [kitId], references: [id])
+
+  exchangeReturnedItems ProductExchangeReturnedItem[]
 
   @@index([orderId])
   @@map("order_items")
@@ -931,4 +997,79 @@ model AuditLog {
   @@index([entity, entityId])
   @@index([createdAt])
   @@map("audit_logs")
+}
+
+enum ExchangeItemCondition {
+  RESALE
+  DAMAGED
+}
+
+enum ExchangeSettlementType {
+  EVEN
+  CUSTOMER_PAYS
+  STORE_CREDIT
+  CASH_REFUND
+}
+
+model ProductExchange {
+  id               String                 @id @default(uuid())
+  code             String                 @unique
+  orderId          String
+  customerId       String?
+  userId           String
+  cashSessionId    String?
+  reason           String
+  returnedTotal    Decimal                @db.Decimal(10, 2)
+  replacementTotal Decimal                @db.Decimal(10, 2)
+  difference       Decimal                @db.Decimal(10, 2)
+  settlementType   ExchangeSettlementType
+  paymentMethod    PosPaymentMethod?
+  notes            String?                @db.Text
+  createdAt        DateTime               @default(now())
+
+  order            Order                          @relation(fields: [orderId], references: [id])
+  customer         Customer?                      @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  user             User                           @relation(fields: [userId], references: [id])
+  cashSession      CashSession?                   @relation(fields: [cashSessionId], references: [id])
+  returnedItems    ProductExchangeReturnedItem[]
+  replacementItems ProductExchangeReplacementItem[]
+
+  @@index([orderId])
+  @@index([customerId])
+  @@index([createdAt])
+  @@map("product_exchanges")
+}
+
+model ProductExchangeReturnedItem {
+  id         String                @id @default(uuid())
+  exchangeId String
+  orderItemId String
+  productId  String
+  quantity   Int
+  unitPrice  Decimal               @db.Decimal(10, 2)
+  totalPrice Decimal               @db.Decimal(10, 2)
+  condition  ExchangeItemCondition
+
+  exchange  ProductExchange @relation(fields: [exchangeId], references: [id], onDelete: Cascade)
+  orderItem OrderItem       @relation(fields: [orderItemId], references: [id])
+  product   Product         @relation(fields: [productId], references: [id])
+
+  @@index([exchangeId])
+  @@index([orderItemId])
+  @@map("product_exchange_returned_items")
+}
+
+model ProductExchangeReplacementItem {
+  id         String  @id @default(uuid())
+  exchangeId String
+  productId  String
+  quantity   Int
+  unitPrice  Decimal @db.Decimal(10, 2)
+  totalPrice Decimal @db.Decimal(10, 2)
+
+  exchange ProductExchange @relation(fields: [exchangeId], references: [id], onDelete: Cascade)
+  product  Product         @relation(fields: [productId], references: [id])
+
+  @@index([exchangeId])
+  @@map("product_exchange_replacement_items")
 }

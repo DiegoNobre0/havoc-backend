@@ -108,6 +108,7 @@ export const createProductSchema = z
     initialBatchExpirationDate: z.coerce.date().optional(),
     ...fiscalProductFields,
     category_ids: z.array(z.string().uuid()).default([]),
+    suggestedCategoryName: optionalNormalizedString(120),
     isActive: z.boolean().default(true),
     imageUrl: z.string().url().optional(),
     manufacturer: z.string().trim().min(2).optional(),
@@ -160,6 +161,8 @@ export const updateProductSchema = z.object({
   controlsBatch: z.boolean().optional(),
   ...fiscalProductFields,
   category_ids: z.array(z.string().uuid()).optional(),
+  suggestedCategoryName: optionalNormalizedString(120),
+  imageUrl: z.string().url().optional(),
   isActive: z.boolean().optional(),
   manufacturer: z.string().trim().min(2).optional(),
   manufacturerDomain: manufacturerDomainSchema.optional(),
@@ -272,11 +275,26 @@ export const stockSummaryQuerySchema = z.object({
 export const pdfImportItemSchema = z.object({
   sku: z.string().trim().min(1),
   name: z.string().trim().min(2),
+  barcode: z.string().trim().optional(),
+  categoryGroup: z.string().trim().optional(),
+  unit: z.string().trim().optional(),
   description: z.string().trim().min(10).optional(),
   price: z.number().positive(),
   cost: z.number().nonnegative().optional(),
   stock: z.number().int().nonnegative(),
   categories: z.array(z.string().trim().min(2)).default([]),
+  fiscal: z
+    .object({
+      ncm: z.string().trim().optional(),
+      cest: z.string().trim().nullable().optional(),
+      cfop: z.string().trim().optional(),
+      csosn: z.enum(['102', '400', '500']).optional(),
+      pisCst: z.enum(['49', '99']).optional(),
+      cofinsCst: z.enum(['49', '99']).optional(),
+      origin: z.number().int().min(0).max(8).optional(),
+      taxableUnit: z.string().trim().optional(),
+    })
+    .optional(),
 });
 
 export type PdfImportItem = z.infer<typeof pdfImportItemSchema>;

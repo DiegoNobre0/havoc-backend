@@ -3,13 +3,11 @@ import { after, test } from 'node:test';
 import { Prisma } from '@prisma/client';
 import {
   barcodeLookupBodySchema,
+  extractNutritionFocusedExcerpt,
+  inferSimplesNacionalFiscal,
   normalizeOpenFoodFactsProduct,
 } from '../src/modules/catalog/products/product-barcode-lookup.service.js';
-import {
-  calculateStorefrontShippingCost,
-  FREE_SHIPPING_MAX_REGION_COST,
-  FREE_SHIPPING_THRESHOLD,
-} from '../src/modules/storefront/storefront-checkout.service.js';
+import { calculateStorefrontShippingCost } from '../src/modules/storefront/storefront-checkout.service.js';
 import { redis } from '../src/shared/redis/redis.js';
 
 after(async () => {
@@ -73,29 +71,60 @@ test('normalizeOpenFoodFactsProduct retorna NOT_FOUND quando não há dados úte
   assert.equal(result.labelFacts.nutritionFacts, null);
 });
 
-test('calculateStorefrontShippingCost libera frete grátis acima de R$ 300 apenas para regiões até R$ 15 (Camaçari Sede)', () => {
-  assert.equal(Number(FREE_SHIPPING_THRESHOLD), 300);
-  assert.equal(Number(FREE_SHIPPING_MAX_REGION_COST), 15);
-
-  // Camaçari Sede (frete R$ 10 ou R$ 15) com subtotal >= R$ 300 -> Frete Grátis (R$ 0)
+test('calculateStorefrontShippingCost aplica integralmente o valor da regra de entrega regional', () => {
   assert.equal(
     Number(calculateStorefrontShippingCost(new Prisma.Decimal(300), new Prisma.Decimal(10))),
-    0,
+    10,
   );
   assert.equal(
     Number(calculateStorefrontShippingCost(new Prisma.Decimal(350), new Prisma.Decimal(15))),
-    0,
+    15,
   );
-
-  // Abaixo de R$ 300 -> cobra o frete normal da região
   assert.equal(
-    Number(calculateStorefrontShippingCost(new Prisma.Decimal(299.99), new Prisma.Decimal(12))),
-    12,
+    Number(calculateStorefrontShippingCost(new Prisma.Decimal(120), new Prisma.Decimal(8))),
+    8,
   );
-
-  // Região fora da Sede (ex.: Orla / frete > R$ 15, como R$ 20) -> mantém o frete mesmo acima de R$ 300
   assert.equal(
-    Number(calculateStorefrontShippingCost(new Prisma.Decimal(450), new Prisma.Decimal(20))),
-    20,
+    Number(calculateStorefrontShippingCost(new Prisma.Decimal(450), new Prisma.Decimal(45))),
+    45,
   );
+});
+
+test('inferSimplesNacionalFiscal preenche impostos Simples Nacional ME de acordo com o produto/CNAE', () => {
+  const whey = inferSimplesNacionalFiscal({ name: '100% Pure Whey 900g' });
+  assert.equal(whey.ncm, '21069030');
+  assert.equal(whey.cfop, '5102');
+  assert.equal(whey.csosn, '102');
+  assert.equal(whey.pisCst, '49');
+  assert.equal(whey.cofinsCst, '49');
+  assert.equal(whey.origin, 0);
+  assert.equal(whey.taxableUnit, 'UN');
+
+  const bebida = inferSimplesNacionalFiscal({ name: 'Bebida Energética 473ml' });
+  assert.equal(bebida.ncm, '22029900');
+
+  const shaker = inferSimplesNacionalFiscal({ name: 'Coqueteleira Havoc 600ml' });
+  assert.equal(shaker.ncm, '39241000');
+
+  const shirt = inferSimplesNacionalFiscal({ name: 'Camiseta Oversized Dry Fit' });
+  assert.equal(shirt.ncm, '61091000');
+
+  const custom = inferSimplesNacionalFiscal({
+    name: 'Produto Teste',
+    suggestedNcm: '1806.32.10',
+    suggestedCest: '17.001.00',
+  });
+  assert.equal(custom.ncm, '18063210');
+  assert.equal(custom.cest, '1700100');
+});
+
+test('extractNutritionFocusedExcerpt limita o texto enviado à IA a no máximo 2.500 caracteres mantendo tabela e modo de uso', () => {
+  const filler = 'texto generico de navegacao '.repeat(200);
+  const longHtmlText =
+    `${filler} Tabela Nutricional Porção 30g Proteínas 21g Carboidratos 4g ` +
+    `${filler} Modo de uso Misturar 1 scoop em 200ml de água ${filler}`;
+  const excerpt = extractNutritionFocusedExcerpt(longHtmlText);
+  assert.ok(excerpt.length <= 2_500);
+  assert.match(excerpt, /Tabela Nutricional/);
+  assert.match(excerpt, /Modo de uso/);
 });

@@ -72,7 +72,7 @@ export function validateManufacturerSourceUrl(value: string, manufacturerDomain:
   return url;
 }
 
-async function assertPublicDestination(hostname: string) {
+async function assertPublicDestinationList(hostname: string) {
   if (net.isIP(hostname) || hostname.toLowerCase() === 'localhost') {
     throw new AppError('Destino de rede não permitido.', 400);
   }
@@ -85,7 +85,7 @@ async function assertPublicDestination(hostname: string) {
   if (addresses.length === 0 || addresses.some(({ address }) => isPrivateAddress(address))) {
     throw new AppError('O domínio do fabricante resolve para uma rede não permitida.', 400);
   }
-  return addresses[0]!;
+  return addresses;
 }
 
 function htmlToText(html: string) {
@@ -119,17 +119,34 @@ function decodeSourceBuffer(buffer: Buffer, contentTypeHeader: string) {
     : decoded;
 }
 
-export async function fetchOfficialSource(initialUrl: string, domain: string) {
-  let url = validateManufacturerSourceUrl(initialUrl, domain);
+export async function fetchPublicSourceDocument(
+  initialUrl: string,
+  requiredDomain?: string,
+): Promise<{ url: string; buffer: Buffer; text: string }> {
+  let url = requiredDomain
+    ? validateManufacturerSourceUrl(initialUrl, requiredDomain)
+    : new URL(manufacturerSourceUrlSchema.parse(initialUrl));
   for (let redirects = 0; redirects <= 3; redirects++) {
-    const destination = await assertPublicDestination(url.hostname);
+    const addresses = await assertPublicDestinationList(url.hostname);
+    const destination = addresses[0]!;
     const lookup = (
       _hostname: string,
-      _options: unknown,
-      callback: (error: NodeJS.ErrnoException | null, address: string, family: number) => void,
-    ) => callback(null, destination.address, destination.family);
-    const httpAgent = new http.Agent({ lookup });
-    const httpsAgent = new https.Agent({ lookup });
+      options: unknown,
+      callback: (
+        error: NodeJS.ErrnoException | null,
+        address: string | Array<{ address: string; family: number }>,
+        family?: number,
+      ) => void,
+    ) => {
+      const opts = options && typeof options === 'object' ? (options as { all?: boolean }) : {};
+      if (opts.all) {
+        callback(null, addresses);
+      } else {
+        callback(null, destination.address, destination.family);
+      }
+    };
+    const httpAgent = new http.Agent({ lookup: lookup as never });
+    const httpsAgent = new https.Agent({ lookup: lookup as never });
     let response;
     try {
       response = await axios.get<ArrayBuffer>(url.toString(), {
@@ -143,7 +160,10 @@ export async function fetchOfficialSource(initialUrl: string, domain: string) {
         httpsAgent,
         validateStatus: (status) =>
           (status >= 200 && status < 300) || (status >= 300 && status < 400),
-        headers: { 'User-Agent': 'HavocProductLabelSync/1.0' },
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; HavocProductLabelSync/1.0)',
+          Accept: 'text/html,application/xhtml+xml,application/pdf,text/plain;q=0.9,*/*;q=0.8',
+        },
       });
     } finally {
       httpAgent.destroy();
@@ -154,7 +174,10 @@ export async function fetchOfficialSource(initialUrl: string, domain: string) {
       const location = response.headers.location;
       if (!location || redirects === 3)
         throw new AppError('Redirecionamento inválido na fonte.', 422);
-      url = validateManufacturerSourceUrl(new URL(location, url).toString(), domain);
+      const nextUrl = new URL(location, url).toString();
+      url = requiredDomain
+        ? validateManufacturerSourceUrl(nextUrl, requiredDomain)
+        : new URL(manufacturerSourceUrlSchema.parse(nextUrl));
       continue;
     }
 
@@ -184,6 +207,10 @@ export async function fetchOfficialSource(initialUrl: string, domain: string) {
     return { url: url.toString(), buffer, text };
   }
   throw new AppError('Não foi possível obter a fonte oficial.', 422);
+}
+
+export async function fetchOfficialSource(initialUrl: string, domain: string) {
+  return fetchPublicSourceDocument(initialUrl, domain);
 }
 
 type SerperResult = { link?: unknown; title?: unknown; snippet?: unknown };
@@ -441,7 +468,11 @@ export class ProductFactsService {
   async getByProductId(productId: string) {
     const product = await prisma.product.findFirst({
       where: { id: productId, deletedAt: null },
-      include: { labelFacts: true },
+      include: {
+        labelFacts: true,
+        barcodes: { orderBy: { isPrimary: 'desc' }, take: 3 },
+        categories: { select: { name: true } },
+      },
     });
     if (!product) throw new AppError('Produto não encontrado.', 404);
     return product.labelFacts;
@@ -510,7 +541,11 @@ export class ProductFactsService {
   ) {
     const product = await prisma.product.findFirst({
       where: { id: productId, deletedAt: null },
-      include: { labelFacts: true },
+      include: {
+        labelFacts: true,
+        barcodes: { orderBy: { isPrimary: 'desc' }, take: 3 },
+        categories: { select: { name: true } },
+      },
     });
     if (!product) throw new AppError('Produto não encontrado.', 404);
 
@@ -701,6 +736,76 @@ export class ProductFactsService {
       );
     } catch (error) {
       if (error instanceof AppError && error.statusCode === 409) throw error;
+      const canFallbackToBarcodeLookup =
+        !input.manufacturerDomain &&
+        !input.sourceUrl &&
+        error instanceof AppError &&
+        [404, 422].includes(error.statusCode);
+      if (canFallbackToBarcodeLookup) {
+        try {
+          const { ProductBarcodeLookupService } =
+            await import('../products/product-barcode-lookup.service.js');
+          const primaryBarcode = product.barcodes[0]?.code ?? null;
+          const isAccessory = product.categories.some((c) =>
+            /acess[oó]rios|vestu[aá]rio|luvas|straps|barras de exerc|cones|tapetes|protetores/i.test(
+              c.name,
+            ),
+          );
+          const barcodeLookup = await new ProductBarcodeLookupService().enrichCatalogItem({
+            productName: product.name,
+            brand: product.brand ?? null,
+            barcode: primaryBarcode,
+            categories: product.categories.map((c) => c.name),
+            skipNutrition: isAccessory,
+          });
+          const facts = barcodeLookup.labelFacts;
+          const hasUsefulFacts = Boolean(
+            facts.nutritionFacts?.length ||
+            facts.usageInstructions ||
+            facts.ingredients ||
+            facts.servingSize,
+          );
+          if (
+            barcodeLookup.found &&
+            hasUsefulFacts &&
+            barcodeLookup.sourceUrl &&
+            barcodeLookup.manufacturerDomain
+          ) {
+            await assertCurrentIdentity();
+            const resolvedDomain = manufacturerDomainSchema.parse(barcodeLookup.manufacturerDomain);
+            const fallbackSourceUrl = manufacturerSourceUrlSchema.parse(barcodeLookup.sourceUrl);
+            await prisma.productLabel.updateMany({
+              where: { productId, version: labelVersion },
+              data: {
+                manufacturer: facts.manufacturer ?? product.brand ?? manufacturer,
+                manufacturerDomain: resolvedDomain,
+                sourceUrl: fallbackSourceUrl,
+                sourceTitle: barcodeLookup.sourceTitle ?? product.name,
+                sourceRetrievedAt: new Date(),
+                sourceHash: null,
+                evidence: Prisma.JsonNull,
+                servingSize: facts.servingSize ?? null,
+                servingsPerContainer: facts.servingsPerContainer ?? null,
+                usageInstructions: facts.usageInstructions ?? null,
+                ingredients: facts.ingredients ?? null,
+                allergenStatement: facts.allergenStatement ?? null,
+                warnings: facts.warnings ?? Prisma.JsonNull,
+                nutritionFacts:
+                  (facts.nutritionFacts as Prisma.InputJsonValue | undefined) ?? Prisma.JsonNull,
+                exactProductMatch: true,
+                status: 'SOURCE_MATCHED',
+                identityHash,
+                nextSyncAt: new Date(Date.now() + 30 * 24 * 60 * 60_000),
+                lastSyncErrorCode: null,
+                version: { increment: 1 },
+              },
+            });
+            return await prisma.productLabel.findUniqueOrThrow({ where: { productId } });
+          }
+        } catch {
+          // Falls through to NOT_FOUND / FAILED below.
+        }
+      }
       const notFound = error instanceof AppError && [404, 422].includes(error.statusCode);
       await mark(notFound ? 'NOT_FOUND' : 'FAILED', notFound ? 'NO_EXACT_SOURCE' : 'SYNC_FAILED');
       if (error instanceof AppError) throw error;
@@ -711,7 +816,11 @@ export class ProductFactsService {
   async syncForConsultant(productId: string) {
     const product = await prisma.product.findFirst({
       where: { id: productId, deletedAt: null },
-      include: { labelFacts: true },
+      include: {
+        labelFacts: true,
+        barcodes: { orderBy: { isPrimary: 'desc' }, take: 3 },
+        categories: { select: { name: true } },
+      },
     });
     if (!product) throw new AppError('Produto não encontrado.', 404);
     if (

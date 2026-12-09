@@ -12,14 +12,14 @@ export class AuthService {
 
     if (!user || !user.isActive || user.deletedAt) {
       // Usamos a mesma mensagem genérica para não dar dicas a invasores
-      throw new AppError('E-mail ou senha incorretos.', 401);
+      throw new AppError('Login ou senha incorretos.', 401);
     }
 
     // 2. Compara a senha em texto limpo com o hash salvo no banco
     const isPasswordValid = await compare(password, user.password);
 
     if (!isPasswordValid) {
-      throw new AppError('E-mail ou senha incorretos.', 401);
+      throw new AppError('Login ou senha incorretos.', 401);
     }
 
     await prisma.user.update({

@@ -19,6 +19,7 @@ type CandidateBase = {
   available: boolean;
   categories: string[];
   contextMatch?: boolean;
+  isBestSeller?: boolean;
 };
 
 export type OfficialLabelFacts = {
@@ -41,6 +42,92 @@ export type OfficialLabelFacts = {
 export type ConsultantCandidate =
   | (CandidateBase & { type: 'product'; labelFacts: OfficialLabelFacts | null })
   | (CandidateBase & { type: 'kit' });
+
+export function isBestSellerRequest(content: string): boolean {
+  const normalized = content
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  return /\b(mais\s+vendid[oa]s?|campe[oa]e?s?\s+de\s+venda|o\s+que\s+mais\s+sai|top\s+vendas|populares|mais\s+procurad[oa]s?|me\s+recomenda\s+algo|o\s+que\s+voc[eê]\s+indica)\b/.test(
+    normalized,
+  );
+}
+
+export async function findBestSellerCandidates(limit = 6): Promise<ConsultantCandidate[]> {
+  const topItems = await prisma.orderItem.groupBy({
+    by: ['productId'],
+    _sum: { quantity: true },
+    where: {
+      productId: { not: null },
+      order: {
+        status: { in: ['CONFIRMED', 'PROCESSING', 'SHIPPED', 'DELIVERED'] },
+      },
+    },
+    orderBy: { _sum: { quantity: 'desc' } },
+    take: limit * 2,
+  });
+
+  const rankedIds = topItems
+    .map((item) => item.productId)
+    .filter((id): id is string => Boolean(id));
+
+  const products = await prisma.product.findMany({
+    where: {
+      isActive: true,
+      deletedAt: null,
+      stock: { gt: 0 },
+      ...(rankedIds.length > 0 ? { id: { in: rankedIds } } : {}),
+    },
+    select: {
+      id: true,
+      slug: true,
+      name: true,
+      description: true,
+      imageUrl: true,
+      price: true,
+      stock: true,
+      labelFacts: {
+        select: {
+          manufacturer: true,
+          manufacturerDomain: true,
+          sourceUrl: true,
+          sourceTitle: true,
+          sourceRetrievedAt: true,
+          servingSize: true,
+          servingsPerContainer: true,
+          usageInstructions: true,
+          ingredients: true,
+          allergenStatement: true,
+          warnings: true,
+          nutritionFacts: true,
+          status: true,
+          exactProductMatch: true,
+        },
+      },
+      categories: { select: { name: true } },
+    },
+    take: limit * 2,
+  });
+
+  const rankIndex = new Map(rankedIds.map((id, idx) => [id, idx]));
+  const sorted = [...products].sort(
+    (a, b) => (rankIndex.get(a.id) ?? 999) - (rankIndex.get(b.id) ?? 999),
+  );
+
+  return sorted.slice(0, limit).map((product) => ({
+    type: 'product' as const,
+    id: product.id,
+    slug: product.slug,
+    name: product.name,
+    description: product.description ?? '',
+    imageUrl: product.imageUrl,
+    price: Number(product.price),
+    available: product.stock > 0,
+    categories: product.categories.map((c) => c.name),
+    labelFacts: publishableLabelFacts(product.labelFacts),
+    isBestSeller: true,
+  }));
+}
 
 export async function listConsultantCategories(): Promise<ConsultantCategory[]> {
   return prisma.category.findMany({

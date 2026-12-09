@@ -37,26 +37,21 @@ function isConservativeResponse(content: string) {
   ].some((claim) => normalized.includes(claim));
 }
 
-function mentionsCandidate(content: string, candidates: ConsultantCandidate[]) {
-  const normalizedContent = content.toLocaleLowerCase('pt-BR');
-  return candidates.some((candidate) =>
-    normalizedContent.includes(candidate.name.toLocaleLowerCase('pt-BR')),
-  );
-}
-
 function fallback(candidates: ConsultantCandidate[]): GeneratedAnswer {
   const available = candidates.filter((candidate) => candidate.available).slice(0, 3);
   if (available.length === 0) {
     return {
       content:
-        'Não encontrei uma opção disponível no catálogo para esse pedido. Tente informar o tipo de suplemento ou produto que você procura.',
+        'Não encontrei uma opção disponível no catálogo para esse pedido no momento. Me diga seu objetivo (massa, energia ou recuperação) para eu te indicar os melhores disponíveis.',
       recommendationKeys: [],
     };
   }
 
+  const hasBestSellers = available.some((c) => c.isBestSeller);
   return {
-    content:
-      'Encontrei estas opções no catálogo. Confira os detalhes e a composição no rótulo antes de escolher.',
+    content: hasBestSellers
+      ? 'Separei os campeões de venda disponíveis na loja que mais combinam com o que você procura. Clique em qualquer card abaixo para ver detalhes e adicionar ao carrinho.'
+      : 'Separei estas opções disponíveis no catálogo que combinam com o que você procura. Clique em qualquer opção abaixo para ver os detalhes.',
     recommendationKeys: available.map((candidate) => `${candidate.type}:${candidate.id}`),
   };
 }
@@ -79,7 +74,7 @@ export async function generateConsultantAnswer(
         {
           role: 'system',
           content:
-            'Você é um consultor de catálogo de suplementos em pt-BR. Entenda o objetivo do cliente e escolha as opções mais relacionadas entre os candidatos reais. O campo content deve ter no máximo 2 frases introdutórias, sem Markdown, sem listar nomes e sem atribuir efeito, benefício ou característica a um produto individual; os cards serão exibidos separadamente. Não faça diagnóstico, promessa de resultado, prescrição, avaliação de segurança individual ou afirmações sobre interação medicamentosa. Descrições comerciais ajudam apenas a localizar o tipo de produto; dados específicos de composição só podem vir de labelFacts ou researchedProfile. Nunca complete fatos ausentes por conhecimento próprio. Escolha no máximo 3 itens disponíveis e somente IDs presentes nos candidatos. Não repita preço ou fonte e não mencione itens fora da lista.',
+            'Você é o vendedor especialista da Havoc Suplementos em pt-BR: prestativo, claro e consultivo. Tire dúvidas reais sobre suplementos (ex.: diferenças entre Whey Concentrado e Isolado, Creatina, Pré-treino, custo-benefício, ganho de massa, definição ou energia) e explique brevemente por que cada opção indicada faz sentido para o cliente, destacando quando for um dos mais vendidos da loja (isBestSeller: true). Responda em texto puro (sem Markdown, asteriscos ou listas com hífen) com 2 a 4 frases diretas. Não faça diagnóstico médico, promessa de cura, prescrição clínica ou afirmações sobre interação medicamentosa. Dados específicos de tabela nutricional ou ingredientes só podem ser citados se constarem em labelFacts ou researchedProfile. Escolha até 3 itens disponíveis entre os candidatos reais fornecidos.',
         },
         ...history.slice(-8).map((message) => ({
           role: message.role === 'USER' ? ('user' as const) : ('assistant' as const),
@@ -95,6 +90,7 @@ export async function generateConsultantAnswer(
               name: candidate.name,
               price: candidate.price,
               available: candidate.available,
+              isBestSeller: Boolean(candidate.isBestSeller),
               categories: candidate.categories,
               description: candidate.description,
               ...(candidate.type === 'product' && candidate.labelFacts
@@ -126,12 +122,7 @@ export async function generateConsultantAnswer(
     ].slice(0, 3);
 
     const responseContent = plainText(parsed.content);
-    if (
-      !responseContent ||
-      !isConservativeResponse(responseContent) ||
-      mentionsCandidate(responseContent, candidates)
-    )
-      return fallback(candidates);
+    if (!responseContent || !isConservativeResponse(responseContent)) return fallback(candidates);
     return { content: responseContent, recommendationKeys };
   } catch (error) {
     logger.warn({ err: error }, 'Storefront consultant OpenAI fallback used');

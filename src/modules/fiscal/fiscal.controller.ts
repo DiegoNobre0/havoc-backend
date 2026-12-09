@@ -85,6 +85,11 @@ export class FiscalController {
     return this.cancellationFile(request, reply, 'pdf');
   }
 
+  async print(request: FastifyRequest, reply: FastifyReply) {
+    const { orderId } = request.params as { orderId: string };
+    return reply.send(await this.service.reprintOrderNfce(orderId));
+  }
+
   private async file(request: FastifyRequest, reply: FastifyReply, type: 'xml' | 'pdf') {
     const { orderId } = request.params as { orderId: string };
     const file = await this.service.getDocumentFile(orderId, type);

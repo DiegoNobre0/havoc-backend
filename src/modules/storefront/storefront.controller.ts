@@ -1,5 +1,6 @@
 import { FastifyReply, FastifyRequest } from 'fastify';
 import { StorefrontService } from './storefront.service.js';
+import { CustomersService } from '../customers/customers.service.js';
 import type {
   BestSellersQuery,
   CatalogItemParams,
@@ -8,12 +9,14 @@ import type {
   CheckoutHeaders,
   CheckoutStatusParams,
   CheckoutStatusQuery,
+  StorefrontCustomerLookupBody,
 } from './storefront.schemas.js';
 import { StorefrontCheckoutService } from './storefront-checkout.service.js';
 
 export class StorefrontController {
   private readonly service = new StorefrontService();
   private readonly checkoutService = new StorefrontCheckoutService();
+  private readonly customersService = new CustomersService();
 
   async checkout(
     request: FastifyRequest<{ Body: CheckoutBody; Headers: CheckoutHeaders }>,
@@ -59,5 +62,12 @@ export class StorefrontController {
     reply: FastifyReply,
   ) {
     return reply.send(await this.service.getBestSellers(request.query.limit, request.query.period));
+  }
+
+  async lookupCustomer(
+    request: FastifyRequest<{ Body: StorefrontCustomerLookupBody }>,
+    reply: FastifyReply,
+  ) {
+    return reply.send(await this.customersService.lookupForStorefront(request.body));
   }
 }

@@ -9,6 +9,8 @@ import {
 import { prisma } from '../../database/prisma.js';
 import { env } from '../../env/index.js';
 import { AppError } from '../../shared/errors/AppError.js';
+import { io } from '../../shared/socket/socket.js';
+import { buildNfcePrintPayload } from './fiscal-print.utils.js';
 import { getFiscalClient } from './fiscal.client.js';
 import type { FiscalSettingsMultipart } from './fiscal.multipart.js';
 import { buildFiscalCompanyVersionIdempotencyKey, toFiscalFormData } from './fiscal.multipart.js';
@@ -25,6 +27,7 @@ import {
 } from './fiscal.post-issuance.js';
 import {
   allocateDiscount,
+  allocateShipping,
   formatCents,
   isValidCpf,
   mapFiscalPayments,
@@ -74,16 +77,16 @@ const retryOrderStatuses = new Set<OrderStatus>([
 function fiscalSnapshot(item: FiscalOrder['items'][number]) {
   return {
     name: item.fiscalDescription ?? item.product?.name ?? 'Produto',
-    status: item.fiscalStatus,
-    profile: item.fiscalProfile,
-    ncm: item.fiscalNcm,
-    cest: item.fiscalCest,
-    cfop: item.fiscalCfop,
-    origin: item.fiscalOrigin,
-    csosn: item.fiscalCsosn,
-    pisCst: item.fiscalPisCst,
-    cofinsCst: item.fiscalCofinsCst,
-    taxableUnit: item.fiscalTaxableUnit,
+    status: item.fiscalStatus ?? item.product?.fiscalStatus ?? null,
+    profile: item.fiscalProfile ?? item.product?.fiscalProfile ?? null,
+    ncm: item.fiscalNcm ?? item.product?.ncm ?? null,
+    cest: item.fiscalCest ?? item.product?.cest ?? null,
+    cfop: item.fiscalCfop ?? item.product?.cfop ?? null,
+    origin: item.fiscalOrigin ?? item.product?.origin ?? null,
+    csosn: item.fiscalCsosn ?? item.product?.csosn ?? null,
+    pisCst: item.fiscalPisCst ?? item.product?.pisCst ?? null,
+    cofinsCst: item.fiscalCofinsCst ?? item.product?.cofinsCst ?? null,
+    taxableUnit: item.fiscalTaxableUnit ?? item.product?.taxableUnit ?? null,
   };
 }
 
@@ -379,17 +382,12 @@ function buildFiscalIssuancePayload(
   idempotencyKey: string,
   retry: boolean,
 ) {
-  if (order.channel !== 'POS') {
-    throw new AppError('Somente vendas do PDV podem emitir NFC-e.', 422);
-  }
-  const validStatus = retry
-    ? retryOrderStatuses.has(order.status)
-    : order.status === OrderStatus.CONFIRMED;
+  const validStatus = retryOrderStatuses.has(order.status);
   if (!validStatus) {
     throw new AppError(
       retry
-        ? 'A NFC-e só pode ser reemitida para uma venda ativa e concluída no PDV.'
-        : 'Somente vendas confirmadas podem emitir NFC-e.',
+        ? 'A NFC-e só pode ser reemitida para uma venda ativa e concluída.'
+        : 'Somente pedidos confirmados podem emitir NFC-e.',
       422,
     );
   }
@@ -409,25 +407,41 @@ function buildFiscalIssuancePayload(
 
   const lineTotals = order.items.map((item) => Math.round(Number(item.totalPrice) * 100));
   const discountCents = Math.round(Number(order.discount) * 100);
+  const shippingCents = Math.round(Number(order.shippingCost ?? 0) * 100);
   const discounts = allocateDiscount(lineTotals, discountCents);
-  const paymentResult = mapFiscalPayments(
-    order.posPayments.map((payment) => ({
-      method: payment.method,
-      amountCents: Math.round(Number(payment.amount) * 100),
-      amountTenderedCents:
-        payment.amountTendered === null ? null : Math.round(Number(payment.amountTendered) * 100),
-      changeCents: Math.round(Number(payment.changeAmount) * 100),
-      installments: payment.installments,
-      authorizationCode: payment.authorizationCode,
-    })),
-  );
+  const shippings = allocateShipping(lineTotals, shippingCents);
   const subtotalCents = lineTotals.reduce((sum, value) => sum + value, 0);
+  const netOrderCents = subtotalCents + shippingCents - discountCents;
+
+  const rawPayments =
+    order.posPayments.length > 0
+      ? order.posPayments.map((payment) => ({
+          method: payment.method,
+          amountCents: Math.round(Number(payment.amount) * 100),
+          amountTenderedCents:
+            payment.amountTendered === null
+              ? null
+              : Math.round(Number(payment.amountTendered) * 100),
+          changeCents: Math.round(Number(payment.changeAmount) * 100),
+          installments: payment.installments,
+          authorizationCode: payment.authorizationCode,
+        }))
+      : [
+          {
+            method: (order.paymentMethod ?? 'PIX') as 'CASH' | 'PIX' | 'CREDIT_CARD',
+            amountCents: netOrderCents,
+            amountTenderedCents: null,
+            changeCents: 0,
+            installments: 1,
+            authorizationCode: null,
+          },
+        ];
+
+  const paymentResult = mapFiscalPayments(rawPayments);
   const orderTotalCents = Math.round(Number(order.total) * 100);
-  const paymentsTotalCents = order.posPayments.reduce(
-    (sum, payment) => sum + Math.round(Number(payment.amount) * 100),
-    0,
-  );
-  if (subtotalCents - discountCents !== orderTotalCents || paymentsTotalCents !== orderTotalCents) {
+  const paymentsTotalCents = rawPayments.reduce((sum, payment) => sum + payment.amountCents, 0);
+  const expectedTotalCents = order.posPayments.length > 0 ? orderTotalCents : netOrderCents;
+  if (netOrderCents !== expectedTotalCents || paymentsTotalCents !== expectedTotalCents) {
     throw new AppError('Os totais da venda, desconto e pagamentos estão inconsistentes.', 422);
   }
 
@@ -445,7 +459,7 @@ function buildFiscalIssuancePayload(
     itens: order.items.map((item, index) => {
       const product = fiscalSnapshot(item);
       return {
-        codigo: item.fiscalProductCode!,
+        codigo: item.fiscalProductCode ?? item.product?.sku ?? item.product?.id ?? 'ITEM',
         descricao: product.name,
         ncm: product.ncm!,
         ...(product.cest ? { cest: product.cest } : {}),
@@ -458,9 +472,11 @@ function buildFiscalIssuancePayload(
         quantidade: item.quantity,
         valor_unitario: Number(item.unitPrice),
         desconto: Number(formatCents(discounts[index]!)),
-        gtin: item.fiscalGtin,
+        ...(shippingCents > 0 ? { frete: Number(formatCents(shippings[index]!)) } : {}),
+        gtin: item.fiscalGtin ?? item.product?.barcodes?.[0]?.code ?? null,
       };
     }),
+    ...(shippingCents > 0 ? { frete: Number(formatCents(shippingCents)) } : {}),
     pagamentos: paymentResult.payments,
     ...(paymentResult.changeCents > 0
       ? { troco: Number(formatCents(paymentResult.changeCents)) }
@@ -937,7 +953,7 @@ export class FiscalService {
     }
   }
 
-  async issue(orderId: string, userId: string, requestedIdempotencyKey?: string) {
+  async issue(orderId: string, userId?: string, requestedIdempotencyKey?: string) {
     this.requireEmissionEnabled();
     const existing = await prisma.fiscalDocument.findUnique({
       where: { orderId },
@@ -973,7 +989,7 @@ export class FiscalService {
               environment: identity.environment,
               externalCompanyId: identity.externalCompanyId,
               requestHash: hashFiscalRequest(payload),
-              requestedById: userId,
+              requestedById: userId ?? null,
             },
           },
         },
@@ -1074,7 +1090,7 @@ export class FiscalService {
               environment: document.environment,
               externalCompanyId: document.externalCompanyId,
               requestHash: hashFiscalRequest(payload),
-              requestedById: userId,
+              requestedById: userId ?? null,
             },
           });
           return { replay: false as const, document, attempt, payload };
@@ -1167,7 +1183,12 @@ export class FiscalService {
 
   private requireEmissionEnabled() {
     if (!env.FISCAL_EMISSION_ENABLED) {
-      throw new AppError('A emissão fiscal está desabilitada neste ambiente.', 503);
+      throw new AppError(
+        'A emissão fiscal está desabilitada neste ambiente.',
+        503,
+        true,
+        'FISCAL_EMISSION_DISABLED',
+      );
     }
   }
 
@@ -1176,7 +1197,7 @@ export class FiscalService {
     attemptId: string,
     idempotencyKey: string,
     payload: FiscalIssuancePayload,
-    userId: string,
+    userId?: string,
   ) {
     try {
       const response = await getFiscalClient().post<FiscalApiResponse>(
@@ -1342,7 +1363,7 @@ export class FiscalService {
       throw new AppError('A API fiscal retornou uma resposta sem status da SEFAZ.', 502);
     }
     const authorized = String(response.status_sefaz) === '100';
-    return this.persistIssuanceState(
+    const document = await this.persistIssuanceState(
       documentId,
       attemptId,
       idempotencyKey,
@@ -1360,6 +1381,65 @@ export class FiscalService {
       },
       allowTerminalProjection,
     );
+    if (authorized && document.status === FiscalDocumentStatus.AUTHORIZED && document.xmlBase64) {
+      await this.emitNfcePrintEvent(document);
+    }
+    return document;
+  }
+
+  async reprintOrderNfce(orderId: string) {
+    const document = await prisma.fiscalDocument.findUnique({
+      where: { orderId },
+      include: { order: { select: { code: true } } },
+    });
+    if (!document) throw new AppError('Documento fiscal não encontrado para o pedido.', 404);
+    if (document.status !== FiscalDocumentStatus.AUTHORIZED || !document.xmlBase64) {
+      throw new AppError('Apenas NFC-e autorizada pode ser impressa na térmica.', 422);
+    }
+    const payload = buildNfcePrintPayload(document.xmlBase64, {
+      orderCode: document.order?.code ?? null,
+      environment: document.environment,
+      number: document.number,
+      series: document.series,
+      accessKey: document.accessKey,
+      protocol: document.protocol,
+    });
+    if (!payload) {
+      throw new AppError('Não foi possível extrair os dados de impressão do XML da NFC-e.', 422);
+    }
+    io.to('loja_fisica').emit('imprimir_nfce', payload);
+    return { printed: true, number: payload.numero, series: payload.serie };
+  }
+
+  private async emitNfcePrintEvent(document: {
+    orderId: string;
+    environment: string;
+    number: string | null;
+    series: string | null;
+    accessKey: string | null;
+    protocol: string | null;
+    xmlBase64: string | null;
+  }) {
+    if (!document.xmlBase64) return;
+    try {
+      const order = await prisma.order.findUnique({
+        where: { id: document.orderId },
+        select: { code: true },
+      });
+      const payload = buildNfcePrintPayload(document.xmlBase64, {
+        orderCode: order?.code ?? null,
+        environment: document.environment,
+        number: document.number,
+        series: document.series,
+        accessKey: document.accessKey,
+        protocol: document.protocol,
+      });
+      if (payload) {
+        io.to('loja_fisica').emit('imprimir_nfce', payload);
+      }
+    } catch {
+      // Impressão em tempo real não deve interromper o retorno fiscal.
+    }
   }
 
   private async persistIssuanceState(

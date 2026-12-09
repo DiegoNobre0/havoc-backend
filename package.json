@@ -7,7 +7,7 @@
     "dev": "tsx watch src/server.ts",
     "build": "tsup src",
     "start": "node dist/server.js",
-    "test": "tsx --test tests/product-facts.test.ts tests/product-import.test.ts tests/payments.test.ts tests/storefront-consultant-policy.test.ts tests/storefront-consultant-search.test.ts tests/storefront-consultant-facts.test.ts tests/storefront-consultant-research.test.ts tests/whatsapp-supplement-safety.test.ts tests/stock-utils.test.ts tests/pos.test.ts tests/fiscal.test.ts tests/fiscal-classification.test.ts tests/fiscal-reconciliation.test.ts tests/security-and-utils.test.ts tests/product-barcode-lookup.test.ts tests/storefront-sorting.test.ts",
+    "test": "tsx --test tests/product-facts.test.ts tests/product-import.test.ts tests/payments.test.ts tests/storefront-consultant-policy.test.ts tests/storefront-consultant-search.test.ts tests/storefront-consultant-facts.test.ts tests/storefront-consultant-research.test.ts tests/whatsapp-supplement-safety.test.ts tests/stock-utils.test.ts tests/pos.test.ts tests/fiscal.test.ts tests/fiscal-classification.test.ts tests/fiscal-reconciliation.test.ts tests/security-and-utils.test.ts tests/product-barcode-lookup.test.ts tests/storefront-sorting.test.ts tests/customers.test.ts tests/payment-fees.test.ts tests/exchanges.test.ts",
     "test:integration": "tsx tests/integration/run-integration.ts",
     "lint": "eslint src",
     "format": "prettier --write src/**/*.ts",

@@ -4,6 +4,7 @@ import { AppError } from '../../shared/errors/AppError.js';
 
 const MAX_CERTIFICATE_BYTES = 5 * 1024 * 1024;
 const certificateFields = new Set(['certificado', 'certificate', 'arquivo_certificado']);
+const exactValueFields = new Set(['certificado_senha', 'csc_token', 'csc_token_homologacao']);
 
 export type FiscalSettingsMultipart = {
   environment: 'HOMOLOGACAO' | 'PRODUCAO';
@@ -59,7 +60,10 @@ export async function parseFiscalSettingsMultipart(
           throw new AppError(`Campo duplicado: ${part.fieldname}.`, 400);
         if (typeof part.value !== 'string')
           throw new AppError(`Campo inválido: ${part.fieldname}.`, 400);
-        fields.set(part.fieldname, part.value.trim());
+        fields.set(
+          part.fieldname,
+          exactValueFields.has(part.fieldname) ? part.value : part.value.trim(),
+        );
         continue;
       }
       if (!certificateFields.has(part.fieldname) || certificate) {
@@ -106,6 +110,16 @@ export async function parseFiscalSettingsMultipart(
     throw new AppError('Ambiente deve ser 1/PRODUCAO ou 2/HOMOLOGACAO.', 422);
   }
   fields.set('ambiente', environment === 'HOMOLOGACAO' ? '2' : '1');
+  if (environment === 'HOMOLOGACAO') {
+    if (fields.has('csc_id')) {
+      fields.set('csc_id_homologacao', fields.get('csc_id')!);
+      fields.delete('csc_id');
+    }
+    if (fields.has('csc_token')) {
+      fields.set('csc_token_homologacao', fields.get('csc_token')!);
+      fields.delete('csc_token');
+    }
+  }
   fields.delete('environment');
   fields.delete('externalCompanyId');
   fields.delete('id');

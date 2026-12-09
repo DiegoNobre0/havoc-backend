@@ -9,6 +9,7 @@ import {
   checkoutHeadersSchema,
   checkoutStatusParamsSchema,
   checkoutStatusQuerySchema,
+  storefrontCustomerLookupBodySchema,
 } from './storefront.schemas.js';
 
 export async function storefrontRoutes(app: FastifyInstance) {
@@ -97,5 +98,18 @@ export async function storefrontRoutes(app: FastifyInstance) {
       },
     },
     controller.bestSellers.bind(controller),
+  );
+
+  routes.post(
+    '/customers/lookup',
+    {
+      config: { rateLimit: { max: 15, timeWindow: '1 minute' } },
+      schema: {
+        tags: ['Storefront'],
+        summary: 'Busca dados salvos de cliente que autorizou preenchimento rápido',
+        body: storefrontCustomerLookupBodySchema,
+      },
+    },
+    controller.lookupCustomer.bind(controller),
   );
 }

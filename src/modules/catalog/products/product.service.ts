@@ -5,13 +5,93 @@ import { imageScraperQueue } from '../../../shared/worker/image-scraper.worker.j
 import { PDFParse } from 'pdf-parse';
 import type { FiscalClassificationInput } from '../catalog.schemas.js';
 import { pdfImportItemSchema } from '../catalog.schemas.js';
-import { parseClippInventoryText } from './product-import.parser.js';
+import {
+  formatImportedProductNameAndPackaging,
+  isClippHtmlBuffer,
+  parseClippHtmlExport,
+  parseClippInventoryText,
+} from './product-import.parser.js';
 import { enrichImportedProducts } from './product-import.enrichment.js';
+import { ensureBrandInProductName } from './product-import.utils.js';
+import { inferSimplesNacionalFiscal } from './product-barcode-lookup.service.js';
 import { productIdentityHash } from '../productFacts/product-facts.identity.js';
 import { enqueueProductLabelSync } from '../../../shared/worker/product-label.queue.js';
 import { Prisma } from '@prisma/client';
 import { AppError } from '../../../shared/errors/AppError.js';
+import { StorageService } from '../../../shared/services/storage.service.js';
 import { gtinType, isUsableExpirationDate } from './stock.utils.js';
+
+const catalogStorageService = new StorageService();
+
+async function mirrorExternalImageToR2(imageUrl?: string | null): Promise<{
+  imageUrl?: string;
+  imageKey?: string;
+}> {
+  const cleanUrl = typeof imageUrl === 'string' ? imageUrl.trim() : '';
+  if (!cleanUrl) return {};
+  const r2PublicBase = process.env.R2_PUBLIC_URL?.trim().replace(/\/$/, '') ?? '';
+  if (r2PublicBase && cleanUrl.startsWith(r2PublicBase)) {
+    return { imageUrl: cleanUrl };
+  }
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 7_000);
+    const response = await fetch(cleanUrl, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36',
+      },
+    });
+    clearTimeout(timeout);
+    if (!response.ok) return { imageUrl: cleanUrl };
+    const contentType = (response.headers.get('content-type') || '')
+      .split(';')[0]!
+      .trim()
+      .toLowerCase();
+    if (!contentType.startsWith('image/')) return { imageUrl: cleanUrl };
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (buffer.byteLength < 1000) return { imageUrl: cleanUrl };
+    const uploaded = await catalogStorageService.uploadFile('products', {
+      toBuffer: async () => buffer,
+      mimetype: contentType,
+    });
+    return { imageUrl: uploaded.url, imageKey: uploaded.key };
+  } catch {
+    return { imageUrl: cleanUrl };
+  }
+}
+
+async function resolveOrCreateSuggestedCategory(name?: string | null): Promise<string[]> {
+  const cleaned = typeof name === 'string' ? name.replace(/\s+/g, ' ').trim() : '';
+  const key = normalizedCatalogName(cleaned);
+  if (!key || key === 'null' || key === 'undefined') return [];
+
+  const existing = await prisma.category.findMany({
+    select: { id: true, name: true, slug: true, deletedAt: true },
+  });
+  const matched = existing.find((c) => normalizedCatalogName(c.name) === key);
+  if (matched) {
+    if (matched.deletedAt) {
+      await prisma.category.update({
+        where: { id: matched.id },
+        data: { deletedAt: null, isActive: true },
+      });
+    }
+    return [matched.id];
+  }
+  const baseSlug = catalogSlug(cleaned);
+  let slug = baseSlug;
+  let suffix = 2;
+  while (existing.some((c) => c.slug === slug)) {
+    slug = `${baseSlug}-${suffix++}`;
+  }
+  const created = await prisma.category.create({
+    data: { name: cleaned, slug, isActive: true },
+    select: { id: true },
+  });
+  return [created.id];
+}
 
 function normalizedCatalogName(value: string) {
   return value
@@ -24,6 +104,72 @@ function normalizedCatalogName(value: string) {
 
 function catalogSlug(value: string) {
   return normalizedCatalogName(value).replace(/\s+/g, '-');
+}
+
+type FiscalFieldSnapshot = {
+  ncm?: string | null;
+  cest?: string | null;
+  cfop?: string | null;
+  origin?: number | null;
+  csosn?: string | null;
+  pisCst?: string | null;
+  cofinsCst?: string | null;
+  taxableUnit?: string | null;
+};
+
+const csosnProfileMap = {
+  '102': 'CSOSN_102',
+  '400': 'CSOSN_400',
+  '500': 'CSOSN_500',
+} as const;
+
+export function deriveFiscalClassification(fields: FiscalFieldSnapshot, userId?: string) {
+  const csosn = typeof fields.csosn === 'string' ? fields.csosn.trim() : '';
+  const fiscalProfile = csosnProfileMap[csosn as keyof typeof csosnProfileMap];
+  const ncmValid = /^\d{8}$/.test(fields.ncm ?? '');
+  const cfopValid = /^\d{4}$/.test(fields.cfop ?? '');
+  const originValid =
+    typeof fields.origin === 'number' &&
+    Number.isInteger(fields.origin) &&
+    fields.origin >= 0 &&
+    fields.origin <= 8;
+  const cestValid = fiscalProfile !== 'CSOSN_500' || /^\d{7}$/.test(fields.cest ?? '');
+  const pisValid = fields.pisCst === '49' || fields.pisCst === '99';
+  const cofinsValid = fields.cofinsCst === '49' || fields.cofinsCst === '99';
+  const unitValid = typeof fields.taxableUnit === 'string' && fields.taxableUnit.trim().length > 0;
+
+  if (
+    fiscalProfile &&
+    ncmValid &&
+    cfopValid &&
+    originValid &&
+    cestValid &&
+    pisValid &&
+    cofinsValid &&
+    unitValid
+  ) {
+    return {
+      fiscalStatus: 'CONFIRMED' as const,
+      fiscalProfile,
+      fiscalSource: 'MANUAL' as const,
+      fiscalConfidence: 1,
+      fiscalRuleVersion: null,
+      fiscalBlockedReason: null,
+      fiscalReviewedAt: new Date(),
+      fiscalReviewedById: userId ?? null,
+    };
+  }
+
+  return {
+    fiscalStatus: 'PENDING' as const,
+    fiscalProfile: null,
+    fiscalSource: null,
+    fiscalConfidence: null,
+    fiscalRuleVersion: null,
+    fiscalBlockedReason: null,
+    fiscalReviewedAt: null,
+    fiscalReviewedById: null,
+  };
 }
 
 export class ProductService {
@@ -125,6 +271,7 @@ export class ProductService {
     const {
       category_ids,
       categoryIds,
+      suggestedCategoryName,
       stock_qty,
       stock,
       manufacturer,
@@ -148,8 +295,17 @@ export class ProductService {
         labelFacts.usageInstructions),
     );
 
-    // Garantia dupla: pega a variável que estiver preenchida
-    const catsToConnect = category_ids || categoryIds;
+    const rawCatIds: string[] = category_ids || categoryIds || [];
+    const catsToConnect =
+      rawCatIds.length > 0
+        ? rawCatIds
+        : await resolveOrCreateSuggestedCategory(suggestedCategoryName);
+
+    if (rest.imageUrl) {
+      const mirrored = await mirrorExternalImageToR2(rest.imageUrl);
+      if (mirrored.imageUrl) rest.imageUrl = mirrored.imageUrl;
+      if (mirrored.imageKey) rest.imageKey = mirrored.imageKey;
+    }
 
     const existingProduct = await prisma.product.findUnique({
       where: { slug: rest.slug },
@@ -176,11 +332,13 @@ export class ProductService {
       throw new AppError('A validade do lote inicial deve estar no futuro.', 422);
     }
     const identityHash = productIdentityHash(rest.name);
+    const fiscalClassification = deriveFiscalClassification(rest, userId);
     const product = await prisma.$transaction(
       async (tx) => {
         const created = await tx.product.create({
           data: {
             ...rest,
+            ...fiscalClassification,
             stock: initialStock,
             categories: catsToConnect
               ? { connect: catsToConnect.map((id: string) => ({ id })) }
@@ -270,6 +428,7 @@ export class ProductService {
     const {
       category_ids,
       categoryIds,
+      suggestedCategoryName,
       stock_qty,
       stock,
       manufacturer,
@@ -290,7 +449,18 @@ export class ProductService {
         labelFacts.servingSize ||
         labelFacts.usageInstructions),
     );
-    const catsToConnect = category_ids || categoryIds;
+    const rawCatIds: string[] | undefined = category_ids || categoryIds;
+    const catsToConnect =
+      rawCatIds && rawCatIds.length > 0
+        ? rawCatIds
+        : suggestedCategoryName
+          ? await resolveOrCreateSuggestedCategory(suggestedCategoryName)
+          : rawCatIds;
+    if (rest.imageUrl) {
+      const mirrored = await mirrorExternalImageToR2(rest.imageUrl);
+      if (mirrored.imageUrl) rest.imageUrl = mirrored.imageUrl;
+      if (mirrored.imageKey) rest.imageKey = mirrored.imageKey;
+    }
     const fiscalFieldsChanged = [
       'ncm',
       'cest',
@@ -303,7 +473,20 @@ export class ProductService {
     ].some((field) => Object.hasOwn(rest, field));
     const storedProduct = await prisma.product.findUnique({
       where: { id },
-      select: { name: true, stock: true, controlsBatch: true, labelFacts: true },
+      select: {
+        name: true,
+        stock: true,
+        controlsBatch: true,
+        labelFacts: true,
+        ncm: true,
+        cest: true,
+        cfop: true,
+        origin: true,
+        csosn: true,
+        pisCst: true,
+        cofinsCst: true,
+        taxableUnit: true,
+      },
     });
     if (!storedProduct) throw new AppError('Produto não encontrado.', 404);
     if (
@@ -336,20 +519,21 @@ export class ProductService {
           });
         }
       }
+      const mergedFiscal: FiscalFieldSnapshot = {
+        ncm: rest.ncm !== undefined ? rest.ncm : storedProduct.ncm,
+        cest: rest.cest !== undefined ? rest.cest : storedProduct.cest,
+        cfop: rest.cfop !== undefined ? rest.cfop : storedProduct.cfop,
+        origin: rest.origin !== undefined ? rest.origin : storedProduct.origin,
+        csosn: rest.csosn !== undefined ? rest.csosn : storedProduct.csosn,
+        pisCst: rest.pisCst !== undefined ? rest.pisCst : storedProduct.pisCst,
+        cofinsCst: rest.cofinsCst !== undefined ? rest.cofinsCst : storedProduct.cofinsCst,
+        taxableUnit: rest.taxableUnit !== undefined ? rest.taxableUnit : storedProduct.taxableUnit,
+      };
       const updated = await tx.product.update({
         where: { id },
         data: {
           ...rest,
-          ...(fiscalFieldsChanged && {
-            fiscalStatus: 'PENDING',
-            fiscalProfile: null,
-            fiscalSource: null,
-            fiscalConfidence: null,
-            fiscalRuleVersion: null,
-            fiscalBlockedReason: null,
-            fiscalReviewedAt: null,
-            fiscalReviewedById: null,
-          }),
+          ...(fiscalFieldsChanged && deriveFiscalClassification(mergedFiscal)),
           categories: catsToConnect
             ? { set: catsToConnect.map((catId: string) => ({ id: catId })) }
             : undefined,
@@ -563,23 +747,31 @@ export class ProductService {
     return product;
   }
 
-  async importFromPDF(pdfBuffer: Buffer) {
-    const parser = new PDFParse({ data: pdfBuffer });
-    let rawText: string;
-    try {
-      rawText = (await parser.getText()).text;
-    } finally {
-      await parser.destroy();
+  async importFromPDF(fileBuffer: Buffer, options?: { skipAiEnrichment?: boolean }) {
+    let parsedInventory: ReturnType<typeof parseClippInventoryText>;
+
+    if (isClippHtmlBuffer(fileBuffer)) {
+      parsedInventory = parseClippHtmlExport(fileBuffer);
+    } else {
+      const parser = new PDFParse({ data: fileBuffer });
+      let rawText: string;
+      try {
+        rawText = (await parser.getText()).text;
+      } finally {
+        await parser.destroy();
+      }
+      parsedInventory = parseClippInventoryText(rawText);
     }
 
-    const parsedPdf = parseClippInventoryText(rawText);
     const categories = await prisma.category.findMany({
       select: { id: true, name: true, slug: true, deletedAt: true },
     });
-    const enrichmentBySku = await enrichImportedProducts(
-      parsedPdf.items.map(({ sku, name }) => ({ sku, name })),
-      categories.filter(({ deletedAt }) => deletedAt === null).map(({ name }) => name),
-    );
+    const enrichmentBySku = options?.skipAiEnrichment
+      ? new Map()
+      : await enrichImportedProducts(
+          parsedInventory.items.map(({ sku, name }) => ({ sku, name })),
+          categories.filter(({ deletedAt }) => deletedAt === null).map(({ name }) => name),
+        );
     const categoriesByName = new Map<string, (typeof categories)[number]>();
     for (const category of categories) {
       const key = normalizedCatalogName(category.name);
@@ -594,14 +786,14 @@ export class ProductService {
       atualizados: 0,
       semClassificacao: 0,
       enriquecimentosEnfileirados: 0,
-      erros: parsedPdf.errors.length,
-      detalhesErros: parsedPdf.errors.map((error) => ({
+      erros: parsedInventory.errors.length,
+      detalhesErros: parsedInventory.errors.map((error) => ({
         item: { sku: error.sku, registro: error.record },
         motivo: error.reason,
       })) as { item: unknown; motivo: string }[],
     };
 
-    for (const extracted of parsedPdf.items) {
+    for (const extracted of parsedInventory.items) {
       const enrichment = enrichmentBySku.get(extracted.sku);
       const researchedCategories =
         enrichment && enrichment.confidence !== 'low'
@@ -609,11 +801,17 @@ export class ProductService {
               (value): value is string => Boolean(value),
             )
           : [];
-      if (researchedCategories.length === 0) relatorio.semClassificacao++;
+      const effectiveCategories =
+        researchedCategories.length > 0
+          ? researchedCategories
+          : extracted.categoryGroup
+            ? [extracted.categoryGroup]
+            : [];
+      if (effectiveCategories.length === 0) relatorio.semClassificacao++;
       const rawItem = {
         ...extracted,
         ...(enrichment?.description ? { description: enrichment.description } : {}),
-        categories: [...new Set(researchedCategories)],
+        categories: [...new Set(effectiveCategories)],
       };
       const parsed = pdfImportItemSchema.safeParse(rawItem);
 
@@ -623,19 +821,48 @@ export class ProductService {
           item: rawItem,
           motivo: parsed.error.issues.map((i) => i.message).join('; '),
         });
-        console.error(`Item inválido extraído do PDF:`, rawItem, parsed.error.issues);
+        console.error(`Item inválido extraído do inventário:`, rawItem, parsed.error.issues);
         continue;
       }
 
       const item = parsed.data;
+      const { name: packagedName } = formatImportedProductNameAndPackaging(item.name, {
+        packaging: enrichment?.packaging ?? null,
+        description: item.description ?? null,
+      });
+      const { name: formattedName, brand: formattedBrand } = ensureBrandInProductName(
+        packagedName,
+        enrichment?.brand ?? null,
+      );
+      const fiscalInferred = inferSimplesNacionalFiscal({
+        name: formattedName,
+        categoryName: item.categories[0] ?? null,
+        description: item.description ?? null,
+      });
+      const { fiscalNote: _fiscalNote, ...fiscalDbFields } = {
+        ...fiscalInferred,
+        ...(item.fiscal?.ncm ? { ncm: item.fiscal.ncm } : {}),
+        ...(item.fiscal?.cest !== undefined ? { cest: item.fiscal.cest } : {}),
+        ...(item.fiscal?.cfop ? { cfop: item.fiscal.cfop } : {}),
+        ...(item.fiscal?.csosn ? { csosn: item.fiscal.csosn } : {}),
+        ...(item.fiscal?.pisCst ? { pisCst: item.fiscal.pisCst } : {}),
+        ...(item.fiscal?.cofinsCst ? { cofinsCst: item.fiscal.cofinsCst } : {}),
+        ...(item.fiscal?.origin !== undefined ? { origin: item.fiscal.origin } : {}),
+        ...(item.fiscal?.taxableUnit ? { taxableUnit: item.fiscal.taxableUnit } : {}),
+      };
+      const fiscalClassification = deriveFiscalClassification(fiscalDbFields);
+      const validBarcode =
+        item.barcode && gtinType(item.barcode)
+          ? { code: item.barcode, type: gtinType(item.barcode)! }
+          : null;
 
       try {
-        const slug = catalogSlug(item.name);
+        const slug = catalogSlug(formattedName);
         const categoryConnectIds: { id: string }[] = [];
 
         for (const catName of item.categories) {
           const key = normalizedCatalogName(catName);
-          if (!key) continue;
+          if (!key || key === 'null' || key === 'undefined') continue;
           let category = categoriesByName.get(key);
           if (category?.deletedAt) {
             category = await prisma.category.update({
@@ -664,16 +891,16 @@ export class ProductService {
 
         const existingBySku = await prisma.product.findUnique({
           where: { sku: item.sku },
-          include: { labelFacts: true },
+          include: { labelFacts: true, barcodes: { select: { code: true } } },
         });
         const existingProduct =
           existingBySku ??
           (await prisma.product.findFirst({
             where: {
               deletedAt: null,
-              OR: [{ slug }, { name: { equals: item.name, mode: 'insensitive' } }],
+              OR: [{ slug }, { name: { equals: formattedName, mode: 'insensitive' } }],
             },
-            include: { labelFacts: true },
+            include: { labelFacts: true, barcodes: { select: { code: true } } },
           }));
 
         const isProductActive = item.stock > 0;
@@ -682,22 +909,42 @@ export class ProductService {
             !existingProduct.labelFacts || existingProduct.labelFacts.status === 'PENDING';
           await prisma.$transaction(async (tx) => {
             const canReconcileStock = !existingProduct.controlsBatch;
+            const barcodeTaken = validBarcode
+              ? await tx.productBarcode.findUnique({
+                  where: { code: validBarcode.code },
+                  select: { productId: true },
+                })
+              : null;
             await tx.product.update({
               where: { id: existingProduct.id },
               data: {
                 sku: item.sku,
+                name: formattedName,
+                ...(formattedBrand ? { brand: formattedBrand } : {}),
                 ...(canReconcileStock && { stock: item.stock }),
                 isActive: canReconcileStock ? isProductActive : existingProduct.isActive,
                 deletedAt: null,
                 price: item.price,
+                ...fiscalDbFields,
+                ...fiscalClassification,
                 ...(item.description !== undefined && { description: item.description }),
                 ...(item.cost !== undefined && { cost_price: item.cost }),
                 ...(categoryConnectIds.length > 0 && { categories: { set: categoryConnectIds } }),
+                ...(validBarcode &&
+                  !barcodeTaken && {
+                    barcodes: {
+                      create: {
+                        code: validBarcode.code,
+                        type: validBarcode.type,
+                        isPrimary: existingProduct.barcodes.length === 0,
+                      },
+                    },
+                  }),
                 ...(!existingProduct.labelFacts && {
                   labelFacts: {
                     create: {
                       status: 'PENDING',
-                      identityHash: productIdentityHash(existingProduct.name),
+                      identityHash: productIdentityHash(formattedName),
                     },
                   },
                 }),
@@ -727,23 +974,53 @@ export class ProductService {
           ) {
             relatorio.enriquecimentosEnfileirados++;
           }
+          if (isProductActive && !existingProduct.imageUrl) {
+            await imageScraperQueue
+              .add('scrape-image', {
+                productId: existingProduct.id,
+                productName: formattedName,
+                barcode: validBarcode?.code ?? existingProduct.barcodes[0]?.code ?? null,
+              })
+              .catch((error) =>
+                console.error(`Erro ao enfileirar imagem de ${formattedName}:`, error),
+              );
+          }
           relatorio.atualizados++;
         } else {
           const newProduct = await prisma.$transaction(async (tx) => {
+            const barcodeTaken = validBarcode
+              ? await tx.productBarcode.findUnique({
+                  where: { code: validBarcode.code },
+                  select: { productId: true },
+                })
+              : null;
             const created = await tx.product.create({
               data: {
                 sku: item.sku,
-                name: item.name,
+                name: formattedName,
+                ...(formattedBrand ? { brand: formattedBrand } : {}),
                 slug,
                 price: item.price,
                 description: item.description ?? null,
                 ...(item.cost !== undefined && { cost_price: item.cost }),
                 stock: item.stock,
                 isActive: isProductActive,
+                ...fiscalDbFields,
+                ...fiscalClassification,
+                ...(validBarcode &&
+                  !barcodeTaken && {
+                    barcodes: {
+                      create: {
+                        code: validBarcode.code,
+                        type: validBarcode.type,
+                        isPrimary: true,
+                      },
+                    },
+                  }),
                 labelFacts: {
                   create: {
                     status: 'PENDING',
-                    identityHash: productIdentityHash(item.name),
+                    identityHash: productIdentityHash(formattedName),
                   },
                 },
                 ...(categoryConnectIds.length > 0 && {
@@ -773,7 +1050,11 @@ export class ProductService {
 
           if (isProductActive) {
             await imageScraperQueue
-              .add('scrape-image', { productId: newProduct.id, productName: newProduct.name })
+              .add('scrape-image', {
+                productId: newProduct.id,
+                productName: newProduct.name,
+                barcode: validBarcode?.code ?? null,
+              })
               .catch((error) =>
                 console.error(`Erro ao enfileirar imagem de ${newProduct.name}:`, error),
               );

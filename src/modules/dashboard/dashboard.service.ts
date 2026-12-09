@@ -21,7 +21,7 @@ export class DashboardService {
       prisma.order.count({ where: { createdAt: { gte: todayStart, lte: todayEnd } } }),
 
       prisma.order.aggregate({
-        _sum: { total: true },
+        _sum: { total: true, paymentFeeTotal: true },
         where: {
           createdAt: { gte: todayStart, lte: todayEnd },
           status: { in: ['CONFIRMED', 'PROCESSING', 'SHIPPED', 'DELIVERED'] },
@@ -36,9 +36,14 @@ export class DashboardService {
       }),
     ]);
 
+    const grossToday = Number(revenueToday._sum.total || 0);
+    const feesToday = Number(revenueToday._sum.paymentFeeTotal || 0);
+
     const result = {
       ordersToday,
-      revenueToday: Number(revenueToday._sum.total || 0),
+      revenueToday: grossToday,
+      paymentFeesToday: feesToday,
+      netRevenueToday: Math.max(0, Number((grossToday - feesToday).toFixed(2))),
       pendingOrders,
       newCustomers, // 👉 NOVO
     };

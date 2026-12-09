@@ -2,7 +2,9 @@ import crypto from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { prisma } from '../../database/prisma.js';
 import { AppError } from '../../shared/errors/AppError.js';
+import { orderPrintEvent } from '../../shared/order-events.js';
 import { deleteKeysByPattern } from '../../shared/redis/redis.js';
+import { io } from '../../shared/socket/socket.js';
 import { decrementOrderStock } from '../payments/payments.inventory.js';
 import type {
   CashMovementBody,
@@ -11,12 +13,17 @@ import type {
   OpenSessionBody,
 } from './pos.schemas.js';
 import {
+  buildPaymentConference,
+  calculateBreakdownTotalCents,
   calculateExpectedBalance,
   calculateSaleTotals,
   centsToDecimalString,
   toMoneyCents,
   validateAndTotalPayments,
 } from './pos.utils.js';
+import { CustomersService } from '../customers/customers.service.js';
+import { resolveRuleForPayment } from '../payment-fees/payment-fees.service.js';
+import { calculatePaymentFee } from '../payment-fees/payment-fees.utils.js';
 
 const sessionInclude = Prisma.validator<Prisma.CashSessionInclude>()({
   openedBy: { select: { id: true, name: true } },
@@ -35,12 +42,17 @@ type SessionWithSummaryData = Prisma.CashSessionGetPayload<{ include: typeof ses
 type PosSale = Prisma.OrderGetPayload<{ include: typeof saleInclude }>;
 
 export class PosService {
-  async getCurrentSession() {
+  private readonly customersService = new CustomersService();
+  async getCurrentSession(userRole?: string) {
     const session = await prisma.cashSession.findFirst({
       where: { status: 'OPEN' },
       include: sessionInclude,
     });
-    return session ? this.formatSession(session) : null;
+    return session
+      ? this.formatSession(session, {
+          hideExpected: userRole !== undefined && userRole !== 'ADMIN',
+        })
+      : null;
   }
 
   async listSessions(page: number, limit: number) {
@@ -58,6 +70,17 @@ export class PosService {
       data: sessions.map((session) => this.formatSession(session)),
       meta: { total, page, limit, totalPages: Math.ceil(total / limit) },
     };
+  }
+
+  async listShippingRules() {
+    const rules = await prisma.shippingRule.findMany({
+      where: { isActive: true },
+      orderBy: [{ price: 'asc' }, { name: 'asc' }],
+    });
+    return rules.map((rule) => ({
+      ...rule,
+      price: Number(rule.price),
+    }));
   }
 
   async openSession(input: OpenSessionBody, userId: string) {
@@ -90,7 +113,12 @@ export class PosService {
     return this.addMovement(sessionId, input, userId, 'WITHDRAWAL');
   }
 
-  async closeSession(sessionId: string, input: CloseSessionBody, userId: string) {
+  async closeSession(
+    sessionId: string,
+    input: CloseSessionBody,
+    userId: string,
+    userRole?: string,
+  ) {
     const session = await this.serializable(async (transaction) => {
       const current = await transaction.cashSession.findUnique({
         where: { id: sessionId },
@@ -100,7 +128,46 @@ export class PosService {
       if (current.status !== 'OPEN') throw new AppError('A sessão de caixa já está fechada.', 409);
 
       const expectedCents = this.expectedCents(current);
-      const countedCents = toMoneyCents(input.countedBalance);
+      const breakdownCents =
+        input.countedBreakdown && Object.keys(input.countedBreakdown).length > 0
+          ? calculateBreakdownTotalCents(input.countedBreakdown)
+          : null;
+      const countedCents = breakdownCents ?? toMoneyCents(input.countedBalance);
+
+      const sessionPayments = await transaction.posPayment.findMany({
+        where: { order: { cashSessionId: sessionId, status: { not: 'CANCELLED' } } },
+        select: { method: true, amount: true },
+      });
+      let expectedPixCents = 0;
+      let expectedDebitCents = 0;
+      let expectedCreditCents = 0;
+      for (const payment of sessionPayments) {
+        const cents = toMoneyCents(payment.amount.toFixed(2));
+        if (payment.method === 'PIX') expectedPixCents += cents;
+        else if (payment.method === 'DEBIT_CARD') expectedDebitCents += cents;
+        else if (payment.method === 'CREDIT_CARD') expectedCreditCents += cents;
+      }
+
+      const countedPixCents =
+        input.countedPix !== undefined ? toMoneyCents(input.countedPix) : expectedPixCents;
+      const countedDebitCents =
+        input.countedDebit !== undefined ? toMoneyCents(input.countedDebit) : expectedDebitCents;
+      const countedCreditCents =
+        input.countedCredit !== undefined ? toMoneyCents(input.countedCredit) : expectedCreditCents;
+
+      const blindClose = userRole !== undefined && userRole !== 'ADMIN';
+      const paymentConference = buildPaymentConference({
+        expectedCashCents: expectedCents,
+        countedCashCents: countedCents,
+        expectedPixCents,
+        countedPixCents,
+        expectedDebitCents,
+        countedDebitCents,
+        expectedCreditCents,
+        countedCreditCents,
+        blindClose,
+      });
+
       const updated = await transaction.cashSession.updateMany({
         where: { id: sessionId, status: 'OPEN' },
         data: {
@@ -108,6 +175,8 @@ export class PosService {
           expectedBalance: centsToDecimalString(expectedCents),
           countedBalance: centsToDecimalString(countedCents),
           difference: centsToDecimalString(countedCents - expectedCents),
+          ...(input.countedBreakdown ? { countedBreakdown: input.countedBreakdown } : {}),
+          paymentConference,
           closedAt: new Date(),
           closedById: userId,
           ...(input.notes !== undefined ? { notes: input.notes } : {}),
@@ -119,7 +188,9 @@ export class PosService {
         include: sessionInclude,
       });
     });
-    return this.formatSession(session);
+    return this.formatSession(session, {
+      hideExpected: userRole !== undefined && userRole !== 'ADMIN',
+    });
   }
 
   async createSale(input: CreateSaleBody, idempotencyKey: string, userId: string) {
@@ -136,6 +207,7 @@ export class PosService {
     }
 
     let sale: PosSale;
+    let isNewSale = false;
     try {
       sale = await this.serializable(async (transaction) => {
         const repeated = await transaction.order.findUnique({
@@ -237,10 +309,33 @@ export class PosService {
             totalPriceCents: unitPriceCents * item.quantity,
           };
         });
+        const deliveryMethod = input.deliveryMethod ?? 'PICKUP';
+        let shippingRuleId: string | null = null;
+        let shippingCents = 0;
+        let deliveryAddress: string | null = null;
+
+        if (deliveryMethod === 'DELIVERY') {
+          if (input.shippingRuleId) {
+            const rule = await transaction.shippingRule.findFirst({
+              where: { id: input.shippingRuleId, isActive: true },
+              select: { id: true, price: true },
+            });
+            if (!rule) throw new AppError('Taxa de entrega selecionada indisponível.', 400);
+            shippingRuleId = rule.id;
+            shippingCents = toMoneyCents(rule.price.toFixed(2));
+          } else if (input.shippingCost !== undefined) {
+            shippingCents = toMoneyCents(input.shippingCost);
+          } else {
+            throw new AppError('Selecione a taxa de entrega ou informe o valor do frete.', 400);
+          }
+          deliveryAddress = input.deliveryAddress?.trim() || null;
+        }
+
         const discountCents = toMoneyCents(input.discount ?? 0);
         const { subtotalCents, totalCents } = calculateSaleTotals(
           orderItems.map((item) => item.totalPriceCents),
           discountCents,
+          shippingCents,
         );
         const payments = validateAndTotalPayments(input.payments, totalCents);
 
@@ -253,20 +348,57 @@ export class PosService {
               : singleMethod === 'DEBIT_CARD' || singleMethod === 'CREDIT_CARD'
                 ? ('CREDIT_CARD' as const)
                 : null;
+        const customerId = input.customer
+          ? await this.customersService.upsertCustomerFromOrder(transaction, {
+              name: input.customer.name ?? 'Consumidor final',
+              phone: input.customer.phone,
+              cpf: input.customer.cpf,
+            })
+          : null;
+
+        const posFeeRules = await transaction.paymentFeeRule.findMany({
+          where: { channel: 'POS', isActive: true },
+        });
+        const formattedFeeRules = posFeeRules.map((rule) => ({
+          channel: rule.channel,
+          method: rule.method,
+          installments: rule.installments,
+          feePercent: Number(rule.feePercent),
+          fixedFee: Number(rule.fixedFee),
+          isActive: rule.isActive,
+        }));
+        const paymentsWithFees = payments.map((payment) => {
+          const matchedRule = resolveRuleForPayment(
+            formattedFeeRules,
+            'POS',
+            payment.method,
+            payment.installments,
+          );
+          const fee = calculatePaymentFee(payment.amountCents, matchedRule);
+          return { ...payment, ...fee };
+        });
+        const paymentFeeTotalCents = paymentsWithFees.reduce((sum, p) => sum + p.feeCents, 0);
+        const netTotalCents = Math.max(0, totalCents - paymentFeeTotalCents);
+
         const created = await transaction.order.create({
           data: {
             code: this.createSaleCode(),
             status: 'CONFIRMED',
             channel: 'POS',
-            deliveryMethod: 'PICKUP',
+            deliveryMethod,
+            shippingRuleId,
+            deliveryAddress,
             paymentMethod: legacyPaymentMethod,
+            customerId,
             customerName: input.customer?.name ?? 'Consumidor final',
             customerPhone: input.customer?.phone ?? '',
             customerCpf: input.customer?.cpf ?? null,
             subtotal: centsToDecimalString(subtotalCents),
-            shippingCost: 0,
+            shippingCost: centsToDecimalString(shippingCents),
             discount: centsToDecimalString(discountCents),
             total: centsToDecimalString(totalCents),
+            paymentFeeTotal: centsToDecimalString(paymentFeeTotalCents),
+            netTotal: centsToDecimalString(netTotalCents),
             notes: input.notes ?? null,
             userId,
             cashSessionId: session.id,
@@ -296,7 +428,7 @@ export class PosService {
               })),
             },
             posPayments: {
-              create: payments.map((payment) => ({
+              create: paymentsWithFees.map((payment) => ({
                 method: payment.method,
                 amount: centsToDecimalString(payment.amountCents),
                 amountTendered:
@@ -306,6 +438,9 @@ export class PosService {
                 changeAmount: centsToDecimalString(payment.changeCents),
                 installments: payment.installments,
                 authorizationCode: payment.authorizationCode ?? null,
+                feePercent: payment.feePercent.toFixed(4),
+                feeAmount: centsToDecimalString(payment.feeCents),
+                netAmount: centsToDecimalString(payment.netCents),
               })),
             },
             statusHistory: {
@@ -331,6 +466,7 @@ export class PosService {
             },
           });
         }
+        isNewSale = true;
         return created;
       });
     } catch (error) {
@@ -345,6 +481,23 @@ export class PosService {
     }
 
     await this.clearCatalogCache();
+    if (isNewSale && sale.deliveryMethod === 'DELIVERY' && io) {
+      const methodLabels: Record<string, string> = {
+        CASH: 'DINHEIRO',
+        PIX: 'PIX',
+        DEBIT_CARD: 'DÉBITO',
+        CREDIT_CARD: 'CRÉDITO',
+      };
+      const paymentLabel =
+        sale.posPayments
+          .map((p) => methodLabels[p.method] ?? p.method)
+          .filter((value, index, arr) => arr.indexOf(value) === index)
+          .join(' + ') || 'PDV';
+      io.to('loja_fisica').emit(
+        'imprimir_cupom',
+        orderPrintEvent(sale, { paid: true, method: paymentLabel }),
+      );
+    }
     return this.saleResponse(sale);
   }
 
@@ -392,7 +545,7 @@ export class PosService {
     );
   }
 
-  private formatSession(session: SessionWithSummaryData) {
+  private formatSession(session: SessionWithSummaryData, options?: { hideExpected?: boolean }) {
     const totals = { supplies: 0, withdrawals: 0, cashSales: 0, refunds: 0, adjustments: 0 };
     for (const movement of session.movements) {
       const amount = toMoneyCents(movement.amount.toFixed(2));
@@ -402,16 +555,25 @@ export class PosService {
       else if (movement.type === 'REFUND') totals.refunds += amount;
       else totals.adjustments += amount;
     }
+    const hideExpected = options?.hideExpected === true;
     return {
       id: session.id,
       status: session.status,
       openingBalance: Number(session.openingBalance),
-      expectedBalance:
-        session.expectedBalance === null
+      expectedBalance: hideExpected
+        ? null
+        : session.expectedBalance === null
           ? this.expectedCents(session) / 100
           : Number(session.expectedBalance),
       countedBalance: session.countedBalance === null ? null : Number(session.countedBalance),
-      difference: session.difference === null ? null : Number(session.difference),
+      difference: hideExpected
+        ? null
+        : session.difference === null
+          ? null
+          : Number(session.difference),
+      countedBreakdown: session.countedBreakdown ?? null,
+      paymentConference: hideExpected ? null : (session.paymentConference ?? null),
+      blindClose: hideExpected,
       openedAt: session.openedAt,
       closedAt: session.closedAt,
       notes: session.notes,
@@ -441,6 +603,8 @@ export class PosService {
         shippingCost: Number(sale.shippingCost),
         discount: Number(sale.discount),
         total: Number(sale.total),
+        paymentFeeTotal: Number(sale.paymentFeeTotal),
+        netTotal: Number(sale.netTotal),
         items: sale.items.map((item) => ({
           ...item,
           unitPrice: Number(item.unitPrice),
@@ -452,6 +616,9 @@ export class PosService {
           amount: Number(payment.amount),
           amountTendered: payment.amountTendered === null ? null : Number(payment.amountTendered),
           changeAmount: Number(payment.changeAmount),
+          feePercent: Number(payment.feePercent),
+          feeAmount: Number(payment.feeAmount),
+          netAmount: Number(payment.netAmount),
         })),
       },
       session: session ? this.formatSession(session) : null,
@@ -459,10 +626,20 @@ export class PosService {
   }
 
   private assertSamePayload(sale: PosSale, input: CreateSaleBody) {
+    const deliveryMethod = input.deliveryMethod ?? 'PICKUP';
     const requested = {
       customerName: input.customer?.name ?? 'Consumidor final',
       customerPhone: input.customer?.phone ?? '',
       customerCpf: input.customer?.cpf ?? null,
+      deliveryMethod,
+      shippingRuleId: deliveryMethod === 'DELIVERY' ? (input.shippingRuleId ?? null) : null,
+      shippingCost:
+        deliveryMethod === 'PICKUP'
+          ? 0
+          : input.shippingRuleId
+            ? toMoneyCents(sale.shippingCost.toFixed(2))
+            : toMoneyCents(input.shippingCost ?? 0),
+      deliveryAddress: deliveryMethod === 'DELIVERY' ? input.deliveryAddress?.trim() || null : null,
       notes: input.notes ?? null,
       discount: toMoneyCents(input.discount ?? 0),
       items: input.items.map((item) => `${item.type}:${item.id}:${item.quantity}`).sort(),
@@ -482,6 +659,10 @@ export class PosService {
       customerName: sale.customerName,
       customerPhone: sale.customerPhone,
       customerCpf: sale.customerCpf,
+      deliveryMethod: sale.deliveryMethod ?? 'PICKUP',
+      shippingRuleId: sale.shippingRuleId ?? null,
+      shippingCost: toMoneyCents(sale.shippingCost.toFixed(2)),
+      deliveryAddress: sale.deliveryAddress ?? null,
       notes: sale.notes,
       discount: toMoneyCents(sale.discount.toFixed(2)),
       items: sale.items

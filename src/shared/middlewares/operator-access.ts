@@ -1,0 +1,40 @@
+// Route templates, not raw URLs: parameters and query strings cannot widen access.
+const operatorRoutes = new Set([
+  'GET /users/me',
+  'GET /catalog/products',
+  'GET /catalog/products/resolve/:code',
+  'GET /catalog/kits',
+  'GET /customers/lookup',
+  'GET /pos/session/current',
+  'GET /pos/shipping-rules',
+  'POST /pos/session/open',
+  'POST /pos/session/:id/supply',
+  'POST /pos/session/:id/withdrawal',
+  'POST /pos/session/:id/close',
+  'POST /pos/sales',
+  'GET /orders',
+  'GET /orders/:id',
+  'PATCH /orders/:id/status',
+  'GET /chatbot/sessions',
+  'GET /chatbot/sessions/:id',
+  'GET /chatbot/sessions/:id/messages',
+  'POST /chatbot/sessions/:id/messages',
+  'POST /chatbot/sessions/:id/media',
+  'PATCH /chatbot/sessions/:id/status',
+  'PATCH /chatbot/sessions/:id/tag',
+  'POST /payments/pix',
+  'POST /payments/link',
+  'GET /payments/:id/status',
+  'GET /fiscal/orders/:orderId/document',
+  'GET /fiscal/orders/:orderId/attempts',
+  'GET /fiscal/orders/:orderId/document/xml',
+  'GET /fiscal/orders/:orderId/document/pdf',
+  'POST /fiscal/orders/:orderId/issue',
+  'POST /fiscal/orders/:orderId/retry',
+  'POST /fiscal/orders/:orderId/reconcile',
+  'POST /fiscal/orders/:orderId/print',
+]);
+
+export function canOperatorAccess(method: string, route: string): boolean {
+  return operatorRoutes.has(`${method === 'HEAD' ? 'GET' : method} ${route.replace(/\/$/, '')}`);
+}

@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { buildNfcePrintPayload } from '../src/modules/fiscal/fiscal-print.utils.js';
 import {
   allocateDiscount,
+  allocateShipping,
   isValidCpf,
   mapFiscalPayments,
   validateFiscalProduct,
@@ -157,6 +159,16 @@ test('allocates an order discount proportionally with exact cents', () => {
   );
 });
 
+test('allocates an order shipping fee proportionally with exact cents', () => {
+  const allocation = allocateShipping([2500, 7500], 1001);
+  assert.deepEqual(allocation, [250, 751]);
+  assert.equal(
+    allocation.reduce((sum, value) => sum + value, 0),
+    1001,
+  );
+  assert.deepEqual(allocateShipping([2500, 7500], 0), [0, 0]);
+});
+
 test('allocates a full discount without exceeding any line', () => {
   assert.deepEqual(allocateDiscount([1, 2, 7], 10), [1, 2, 7]);
   assert.throws(() => allocateDiscount([100], 101), /desconto fiscal é inválido/);
@@ -180,7 +192,7 @@ test('maps fiscal payment codes, card integration and total cash change', () => 
     { forma: '01', valor: '30.00' },
     { forma: '03', valor: '75.00', integracao: 2 },
     { forma: '04', valor: '10.00', integracao: 2 },
-    { forma: '17', valor: '20.00' },
+    { forma: '17', valor: '20.00', integracao: 2 },
   ]);
 });
 
@@ -573,4 +585,49 @@ test('builds a complete fiscal summary and converts Decimal amounts', () => {
   assert.equal(summary.counts.UNKNOWN, 0);
   assert.equal(summary.authorizedGrossAmount, 123.45);
   assert.equal(summary.cancelledGrossAmount, 20.1);
+});
+
+test('extracts Havoc Suplemento NFC-e print payload with 2 copies and decoded QR code from XML', () => {
+  const xml = `<?xml version="1.0" encoding="utf-8"?>
+<nfeProc xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00">
+  <NFe>
+    <infNFe Id="NFe29261166407643000162650010000000051358599590" versao="4.00">
+      <ide><tpAmb>2</tpAmb><serie>1</serie><nNF>5</nNF><dhEmi>2026-11-27T14:00:51-03:00</dhEmi></ide>
+      <emit>
+        <CNPJ>66407643000162</CNPJ>
+        <xNome>A ALVES OLIVEIRA LTDA</xNome>
+        <xFant>Havoc Suplemento</xFant>
+        <enderEmit><xLgr>R FRANCISCO DRUMOND</xLgr><nro>10</nro><xBairro>CENTRO</xBairro><CEP>42800063</CEP><xMun>CAMACARI</xMun><UF>BA</UF><fone>7181713491</fone></enderEmit>
+        <IE>245618626</IE>
+      </emit>
+      <dest><CPF>52998224725</CPF><xNome>CONSUMIDOR</xNome></dest>
+      <det nItem="1"><prod><cProd>QA-1</cProd><xProd>WHEY PROTEIN 900G</xProd><qCom>1.0000</qCom><uCom>UN</uCom><vUnCom>129.9000</vUnCom><vProd>129.90</vProd></prod></det>
+      <total><ICMSTot><vProd>129.90</vProd><vDesc>0.00</vDesc><vNF>129.90</vNF><vTotTrib>18.45</vTotTrib></ICMSTot></total>
+      <pag><detPag><tPag>17</tPag><vPag>129.90</vPag></detPag><vTroco>0.00</vTroco></pag>
+      <infAdic><infCpl>Val Aprox Tributos R$ 18,45 (Fonte: IBPT/Simples Nacional - Lei 12.741/2012).</infCpl></infAdic>
+    </infNFe>
+    <infNFeSupl><qrCode><![CDATA[http://hnfe.sefaz.ba.gov.br/servicos/nfce/qrcode.aspx?p=29261166407643000162650010000000051358599590|2|2&amp;hash=ABC]]></qrCode><urlChave>http://hinternet.sefaz.ba.gov.br/nfce/consulta</urlChave></infNFeSupl>
+  </NFe>
+  <protNFe><infProt><chNFe>29261166407643000162650010000000051358599590</chNFe><dhRecbto>2026-11-27T11:00:51-03:00</dhRecbto><nProt>329260000208619</nProt></infProt></protNFe>
+</nfeProc>`;
+
+  const payload = buildNfcePrintPayload(Buffer.from(xml, 'utf8').toString('base64'), {
+    orderCode: 'HAV-PDV-1',
+  });
+  assert.ok(payload);
+  assert.equal(payload.emitente.nome, 'Havoc Suplemento');
+  assert.equal(payload.emitente.cep, '42800063');
+  assert.equal(payload.numero, '5');
+  assert.equal(payload.ambiente, 'HOMOLOGACAO');
+  assert.equal(payload.itens[0]?.descricao, 'WHEY PROTEIN 900G');
+  assert.equal(payload.quantidadeItens, 1);
+  assert.equal(payload.tributosAproximados, 18.45);
+  assert.match(payload.informacoesComplementares ?? '', /Lei 12\.741\/2012/);
+  assert.equal(payload.urlConsulta, 'http://hinternet.sefaz.ba.gov.br/nfce/consulta');
+  assert.equal(payload.pagamentos[0]?.label, 'PIX');
+  assert.equal(
+    payload.qrCode,
+    'http://hnfe.sefaz.ba.gov.br/servicos/nfce/qrcode.aspx?p=29261166407643000162650010000000051358599590|2|2&hash=ABC',
+  );
+  assert.deepEqual(payload.vias, ['1ª VIA - CONSUMIDOR', '2ª VIA - ESTABELECIMENTO']);
 });

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  buildPaymentConference,
+  calculateBreakdownTotalCents,
   calculateExpectedBalance,
   calculateSaleTotals,
   centsToDecimalString,
@@ -33,8 +35,15 @@ test('totals split payments exactly', () => {
 test('calculates subtotal, discount and final sale total', () => {
   assert.deepEqual(calculateSaleTotals([2500, 4990, 1010], 500), {
     subtotalCents: 8500,
+    shippingCents: 0,
     discountCents: 500,
     totalCents: 8000,
+  });
+  assert.deepEqual(calculateSaleTotals([2500, 4990], 500, 1000), {
+    subtotalCents: 7490,
+    shippingCents: 1000,
+    discountCents: 500,
+    totalCents: 7990,
   });
   assert.throws(() => calculateSaleTotals([1000], 1001), /maior que o subtotal/);
 });
@@ -69,4 +78,50 @@ test('calculates expected cash balance by movement type', () => {
     ]),
     15750,
   );
+});
+
+test('calculates Brazilian bills and coins breakdown accurately', () => {
+  const total = calculateBreakdownTotalCents({
+    '200': 1,
+    '50': 2,
+    '10': 1,
+    '1': 3,
+    '0.50': 2,
+    '0.25': 1,
+  });
+  // 200 + 100 + 10 + 3 + 1 + 0.25 = 314.25
+  assert.equal(total, 31425);
+});
+
+test('builds payment conference and flags discrepancies across payment methods', () => {
+  const ok = buildPaymentConference({
+    expectedCashCents: 15000,
+    countedCashCents: 15000,
+    expectedPixCents: 8000,
+    countedPixCents: 8000,
+    expectedDebitCents: 5000,
+    countedDebitCents: 5000,
+    expectedCreditCents: 10000,
+    countedCreditCents: 10000,
+    blindClose: true,
+  });
+  assert.equal(ok.hasDiscrepancy, false);
+  assert.equal(ok.totalExpected, 380);
+  assert.equal(ok.totalDifference, 0);
+  assert.equal(ok.blindClose, true);
+
+  const missingCash = buildPaymentConference({
+    expectedCashCents: 15000,
+    countedCashCents: 13000,
+    expectedPixCents: 8000,
+    countedPixCents: 8000,
+    expectedDebitCents: 5000,
+    countedDebitCents: 5000,
+    expectedCreditCents: 10000,
+    countedCreditCents: 10000,
+    blindClose: false,
+  });
+  assert.equal(missingCash.hasDiscrepancy, true);
+  assert.equal(missingCash.cash.difference, -20);
+  assert.equal(missingCash.totalDifference, -20);
 });

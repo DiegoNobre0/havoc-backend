@@ -32,7 +32,7 @@ export async function fiscalRoutes(app: FastifyInstance) {
   );
 
   const operationalQueryRoute = {
-    preHandler: authorizeRoles(['ADMIN', 'OPERADOR']),
+    preHandler: authorizeRoles(['ADMIN']),
     schema: { tags: ['Fiscal'], security: [{ bearerAuth: [] }] },
   };
   routes.get(
@@ -73,6 +73,7 @@ export async function fiscalRoutes(app: FastifyInstance) {
   routes.post('/orders/:orderId/issue', documentRoute, controller.issue.bind(controller));
   routes.post('/orders/:orderId/retry', documentRoute, controller.retry.bind(controller));
   routes.post('/orders/:orderId/reconcile', documentRoute, controller.reconcile.bind(controller));
+  routes.post('/orders/:orderId/print', documentRoute, controller.print.bind(controller));
   routes.post(
     '/orders/:orderId/cancel',
     {

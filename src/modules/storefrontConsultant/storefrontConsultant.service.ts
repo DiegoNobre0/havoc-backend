@@ -5,7 +5,9 @@ import { AppError } from '../../shared/errors/AppError.js';
 import { ProductFactsService } from '../catalog/productFacts/product-facts.service.js';
 import { generateConsultantAnswer } from './storefrontConsultant.ai.js';
 import {
+  findBestSellerCandidates,
   findConsultantCandidates,
+  isBestSellerRequest,
   listConsultantCategories,
   type ConsultantCandidate,
 } from './storefrontConsultant.catalog.js';
@@ -156,12 +158,15 @@ export class StorefrontConsultantService {
       const hasActiveHealthScreen = latestAssistant?.content === HEALTH_SCREEN_QUESTION;
       const semanticCommercialIntent =
         intent?.isRecommendationRequest === true && intent.requestKind !== 'informational';
-      const allowsRecommendations = allowsConsultantRecommendations(
-        userMessage.content,
-        semanticCommercialIntent,
-        intent?.isRecommendationRequest === true,
-        hasActiveHealthScreen,
-      );
+      const bestSellerRequested = isBestSellerRequest(userMessage.content);
+      const allowsRecommendations =
+        bestSellerRequested ||
+        allowsConsultantRecommendations(
+          userMessage.content,
+          semanticCommercialIntent,
+          intent?.isRecommendationRequest === true,
+          hasActiveHealthScreen,
+        );
       recommendationsAllowed = allowsRecommendations;
       if (allowsRecommendations && intent?.healthScreen === 'needs_screening') {
         answer = { content: HEALTH_SCREEN_QUESTION, recommendations: [] };
@@ -182,18 +187,26 @@ export class StorefrontConsultantService {
       const recentRecommendationKeys = mapRecommendations(
         recentAssistant?.recommendations ?? null,
       ).map((candidate) => `${candidate.type}:${candidate.id}`);
-      const candidates = await findConsultantCandidates(
-        userMessage.content,
-        context,
-        recentRecommendationKeys,
-        allowsRecommendations && intent?.isRecommendationRequest
-          ? {
-              categorySlugs: intent.categorySlugs,
-              catalogTerms: intent.catalogTerms,
-              itemTypes: intent.catalogItemTypes,
-            }
-          : undefined,
-      );
+      const [searchCandidates, bestSellers] = await Promise.all([
+        findConsultantCandidates(
+          userMessage.content,
+          context,
+          recentRecommendationKeys,
+          allowsRecommendations && intent?.isRecommendationRequest
+            ? {
+                categorySlugs: intent.categorySlugs,
+                catalogTerms: intent.catalogTerms,
+                itemTypes: intent.catalogItemTypes,
+              }
+            : undefined,
+        ),
+        bestSellerRequested ? findBestSellerCandidates(6) : Promise.resolve([]),
+      ]);
+      const seenCandidateKeys = new Set(bestSellers.map((c) => `${c.type}:${c.id}`));
+      const candidates = [
+        ...bestSellers,
+        ...searchCandidates.filter((c) => !seenCandidateKeys.has(`${c.type}:${c.id}`)),
+      ];
       let resolvedFactIntents = factIntents;
       if (resolvedFactIntents.length === 0 && productSelectionIndex(userMessage.content) >= 0) {
         const previousUser = [...history].reverse().find((message) => message.role === 'USER');
@@ -311,6 +324,9 @@ export class StorefrontConsultantService {
             recommendations: [],
           };
         } else {
+          if (recommendationCandidates.length === 0 && !bestSellerRequested) {
+            recommendationCandidates = await findBestSellerCandidates(4);
+          }
           const generated = await generateConsultantAnswer(
             userMessage.content,
             recommendationCandidates,

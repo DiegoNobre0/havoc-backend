@@ -34,26 +34,35 @@ export function formatCents(cents: number) {
   return (cents / 100).toFixed(2);
 }
 
-export function allocateDiscount(lineTotals: number[], discountCents: number) {
+function allocateProportionalCents(
+  lineTotals: number[],
+  totalCents: number,
+  invalidMessage: string,
+  maxAllowed?: number,
+) {
   if (lineTotals.length === 0) throw new AppError('A venda não possui itens fiscais.', 422);
   if (lineTotals.some((value) => !Number.isSafeInteger(value) || value <= 0)) {
     throw new AppError('Os totais dos itens fiscais são inválidos.', 422);
   }
   const subtotal = lineTotals.reduce((sum, value) => sum + value, 0);
-  if (!Number.isSafeInteger(discountCents) || discountCents < 0 || discountCents > subtotal) {
-    throw new AppError('O desconto fiscal é inválido.', 422);
+  if (
+    !Number.isSafeInteger(totalCents) ||
+    totalCents < 0 ||
+    (maxAllowed !== undefined && totalCents > maxAllowed)
+  ) {
+    throw new AppError(invalidMessage, 422);
   }
-  if (discountCents === 0) return lineTotals.map(() => 0);
+  if (totalCents === 0) return lineTotals.map(() => 0);
 
   const allocations = lineTotals.map((total, index) => {
-    const numerator = BigInt(total) * BigInt(discountCents);
+    const numerator = BigInt(total) * BigInt(totalCents);
     return {
       index,
       cents: Number(numerator / BigInt(subtotal)),
       remainder: numerator % BigInt(subtotal),
     };
   });
-  let remaining = discountCents - allocations.reduce((sum, item) => sum + item.cents, 0);
+  let remaining = totalCents - allocations.reduce((sum, item) => sum + item.cents, 0);
   allocations
     .slice()
     .sort((a, b) =>
@@ -66,6 +75,20 @@ export function allocateDiscount(lineTotals: number[], discountCents: number) {
       }
     });
   return allocations.map((item) => item.cents);
+}
+
+export function allocateDiscount(lineTotals: number[], discountCents: number) {
+  const subtotal = lineTotals.reduce((sum, value) => sum + value, 0);
+  return allocateProportionalCents(
+    lineTotals,
+    discountCents,
+    'O desconto fiscal é inválido.',
+    subtotal,
+  );
+}
+
+export function allocateShipping(lineTotals: number[], shippingCents: number) {
+  return allocateProportionalCents(lineTotals, shippingCents, 'O frete fiscal é inválido.');
 }
 
 export function validateFiscalProduct(product: FiscalProduct) {
@@ -126,7 +149,9 @@ export function mapFiscalPayments(payments: FiscalPaymentInput[]) {
     return {
       forma: paymentCodes[payment.method],
       valor: formatCents(fiscalAmount!),
-      ...(payment.method === 'CREDIT_CARD' || payment.method === 'DEBIT_CARD'
+      ...(payment.method === 'CREDIT_CARD' ||
+      payment.method === 'DEBIT_CARD' ||
+      payment.method === 'PIX'
         ? {
             integracao: 2,
             ...(payment.authorizationCode ? { autorizacao: payment.authorizationCode } : {}),

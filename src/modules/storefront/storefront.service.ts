@@ -238,6 +238,8 @@ export class StorefrontService {
         label.sourceUrl &&
         label.sourceRetrievedAt
           ? {
+              status: label.status,
+              exactProductMatch: label.exactProductMatch,
               manufacturer: label.manufacturer,
               manufacturerDomain: label.manufacturerDomain,
               servingSize: label.servingSize,

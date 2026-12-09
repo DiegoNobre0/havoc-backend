@@ -1,7 +1,13 @@
 import { z } from 'zod';
 
+export const loginIdentifierSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .regex(/^[a-z0-9._@-]{3,80}$/, 'Informe um login válido (ex: havoc.adm).');
+
 export const loginBodySchema = z.object({
-  email: z.string().trim().toLowerCase().email('E-mail inválido.'),
+  email: loginIdentifierSchema,
   password: z.string().min(1, 'A senha é obrigatória.'),
 });
 

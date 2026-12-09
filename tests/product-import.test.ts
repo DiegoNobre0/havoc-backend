@@ -1,7 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { parseClippInventoryText } from '../src/modules/catalog/products/product-import.parser.js';
-import { productImportFamilyKey } from '../src/modules/catalog/products/product-import.utils.js';
+import {
+  formatImportedProductNameAndPackaging,
+  isClippHtmlBuffer,
+  parseClippHtmlExport,
+  parseClippInventoryText,
+} from '../src/modules/catalog/products/product-import.parser.js';
+import {
+  canonicalizeBrand,
+  ensureBrandInProductName,
+  extractSizeAndFlavorFromName,
+  productImportFamilyKey,
+} from '../src/modules/catalog/products/product-import.utils.js';
 
 const header =
   'Código   Descrição Quantidade Unitário Qtd x Preço Qtd x Custo Qtd x C. Médio';
@@ -85,4 +95,128 @@ test('groups flavors of the same product family for researched categorization', 
     productImportFamilyKey('PROTEIN CRUSH ALPINE MILK 900G UNDER'),
     productImportFamilyKey('PROTEIN CRUSH VITAMIINA DE FRUTAS 900G UNDER'),
   );
+});
+
+test('extracts valid EAN/GTIN barcode from CLIPP row and formats REFIL / SACHE / POTE packaging', () => {
+  const parsed = parseClippInventoryText(`${header}
+601 7891234567895 WHEY 100% 900G PACOTE MAX TITANIUM 3,00 150,00 450,00 300,00 0,00
+Relatório gerado em 31/07/2026`);
+
+  assert.deepEqual(parsed.errors, []);
+  assert.equal(parsed.items[0]?.barcode, '7891234567895');
+  assert.equal(parsed.items[0]?.name, 'WHEY 100% 900G PACOTE MAX TITANIUM');
+
+  assert.deepEqual(
+    formatImportedProductNameAndPackaging('WHEY 100% 900G', { packaging: 'REFIL' }),
+    { name: 'WHEY 100% 900G REFIL', packaging: 'REFIL' },
+  );
+  assert.deepEqual(
+    formatImportedProductNameAndPackaging('CREATINA 5G DOSE UNICA', { packaging: null }),
+    { name: 'CREATINA 5G DOSE UNICA SACHÊ', packaging: 'SACHE' },
+  );
+  assert.deepEqual(
+    formatImportedProductNameAndPackaging('GOLD WHEY POTE 900G', { packaging: 'POTE' }),
+    { name: 'GOLD WHEY POTE 900G', packaging: 'POTE' },
+  );
+  assert.deepEqual(
+    formatImportedProductNameAndPackaging('GOLD WHEY 900G', { packaging: 'POTE' }),
+    { name: 'GOLD WHEY 900G POTE', packaging: 'POTE' },
+  );
+  assert.deepEqual(
+    formatImportedProductNameAndPackaging('HIPERCALORICO MORANGO POUCH 3KG', { packaging: null }),
+    { name: 'HIPERCALORICO MORANGO POUCH 3KG REFIL', packaging: 'REFIL' },
+  );
+});
+
+test('parses CLIPP HTML export with unclosed tr rows, barcode, group and Simples Nacional fiscal', () => {
+  const sampleHtml = `<html><head><title>Estoque</title></head><body><table>
+    <tr><th>Código</th><th>Descrição</th><th>Grupo</th><th>Und.</th><th>Preço</th><th>»Qtd. Estoque</th><th>Custo</th><th>Código de Barras</th><th>CSOSN</th><th>CST COFINS</th><th>CST PIS</th><th>CEST</th><th>Status</th><th>NCM</th><th>CFOP ECF/CFe</th>
+    <tr><td>7</td><td>BLUTER WHEY 100 CHOCOLATE 900G</td><td>WHEY PROTEIN CONCENTRADO</td><td>UN</td><td>120,00</td><td>2,00</td><td>59,80</td><td>7898744162220</td><td>500</td><td>99</td><td>99</td><td></td><td>A</td><td>21069030</td><td>5405</td>
+    <tr><td>31</td><td>WHEY 100 HD COOKIES 900G SACHÊ</td><td>WHEY PROTEIN CONCENTRADO</td><td>UN</td><td>135,00</td><td>0,00</td><td>70,00</td><td>7898708733596</td><td>500</td><td>99</td><td>99</td><td>1709900</td><td>A</td><td>21069030</td><td>5405</td>
+    <tr><td>99</td><td>CREATINA PO 300G</td><td>CREATINA</td><td>UN</td><td>89,90</td><td>5,00</td><td>40,00</td><td></td><td>400</td><td>49</td><td>49</td><td></td><td>A</td><td>21069030</td><td>5102</td>
+    <tr><td></td><td></td><td></td><td></td><td>0,00</td><td>0,00</td><td>0,00</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td>
+  </table></body></html>`;
+
+  const buf = Buffer.from(sampleHtml, 'latin1');
+  assert.equal(isClippHtmlBuffer(buf), true);
+  assert.equal(isClippHtmlBuffer(Buffer.from('%PDF-1.7')), false);
+
+  const parsed = parseClippHtmlExport(buf);
+  assert.deepEqual(parsed.errors, []);
+  assert.equal(parsed.items.length, 3);
+
+  // Sem CEST válido no arquivo -> CSOSN 500 normalizado para 102 / CFOP 5102 (pronto p/ NFC-e)
+  assert.deepEqual(parsed.items[0]?.fiscal, {
+    ncm: '21069030',
+    cest: null,
+    cfop: '5102',
+    csosn: '102',
+    pisCst: '99',
+    cofinsCst: '99',
+    origin: 0,
+    taxableUnit: 'UN',
+  });
+  assert.equal(parsed.items[0]?.barcode, '7898744162220');
+  assert.equal(parsed.items[0]?.categoryGroup, 'Whey Protein Concentrado');
+
+  // Com CEST válido -> mantém CSOSN 500 / CFOP 5405
+  assert.equal(parsed.items[1]?.fiscal?.csosn, '500');
+  assert.equal(parsed.items[1]?.fiscal?.cfop, '5405');
+  assert.equal(parsed.items[1]?.fiscal?.cest, '1709900');
+
+  // CSOSN 400 preservado
+  assert.equal(parsed.items[2]?.fiscal?.csosn, '400');
+  assert.equal(parsed.items[2]?.fiscal?.cfop, '5102');
+});
+
+test('inserts missing brand before trailing packaging and deduplicates SACHÊ SACHÊ', () => {
+  assert.deepEqual(ensureBrandInProductName('ALBUMINA 1KG NATURAL REFIL', 'Naturovos'), {
+    name: 'ALBUMINA 1KG NATURAL NATUROVOS REFIL',
+    brand: 'Naturovos',
+  });
+  assert.deepEqual(
+    ensureBrandInProductName('WHEY 100 HD COOKIES and CREAM 900G SACHÊ SACHÊ', 'Black Skull'),
+    {
+      name: 'WHEY 100 HD COOKIES and CREAM 900G BLACK SKULL SACHÊ',
+      brand: 'Black Skull',
+    },
+  );
+  assert.deepEqual(
+    ensureBrandInProductName('3WHEY FORT 900G COOKIES E CREAM VITAFOR POTE', 'Vitafor'),
+    {
+      name: '3WHEY FORT 900G COOKIES E CREAM VITAFOR POTE',
+      brand: 'Vitafor',
+    },
+  );
+  assert.deepEqual(
+    ensureBrandInProductName('100% WHEY INTEGRALMEDICA POTE', 'Integralmédica'),
+    {
+      name: '100% WHEY INTEGRALMEDICA POTE',
+      brand: 'Integralmédica',
+    },
+  );
+});
+
+test('extractSizeAndFlavorFromName extracts Portuguese size labels and supplement flavors', () => {
+  assert.deepEqual(extractSizeAndFlavorFromName('Multivitamínico 90 Cápsulas DUX'), {
+    sizeLabel: '90 Cápsulas',
+    flavor: null,
+  });
+  assert.deepEqual(extractSizeAndFlavorFromName('ALBUMINA 1KG NATURAL NATUROVOS REFIL'), {
+    sizeLabel: '1kg',
+    flavor: 'Natural',
+  });
+  assert.deepEqual(extractSizeAndFlavorFromName('GOLD WHEY COOKIES E CREAM ADAPTOGEN 900GR'), {
+    sizeLabel: '900g',
+    flavor: 'Cookies & Cream',
+  });
+});
+
+test('canonicalizeBrand rejects literal null/undefined placeholders without injecting NULL into names', () => {
+  assert.equal(canonicalizeBrand('null'), null);
+  assert.equal(canonicalizeBrand('UNDEFINED'), null);
+  assert.deepEqual(ensureBrandInProductName('WHEY BEST GOURMET 900G POTE', 'null'), {
+    name: 'WHEY BEST GOURMET 900G POTE',
+    brand: null,
+  });
 });

@@ -13,10 +13,12 @@ const enrichmentSchema = z.object({
   products: z.array(
     z.object({
       familyKey: z.string().min(1),
+      brand: z.string().trim().min(1).max(80).nullable().optional(),
       description: z.string().trim().min(10).max(500).nullable(),
       primaryCategory: z.string().trim().min(2).max(80).nullable(),
       subtypeCategory: z.string().trim().min(2).max(80).nullable(),
-      sourceUrl: z.string().url().nullable(),
+      packaging: z.enum(['POTE', 'REFIL', 'SACHE']).nullable(),
+      sourceUrl: z.string().trim().min(1).nullable(),
       confidence: z.enum(['high', 'medium', 'low']),
     }),
   ),
@@ -33,10 +35,17 @@ async function searchProduct(name: string) {
       const response = await fetch('https://google.serper.dev/search', {
         method: 'POST',
         headers: { 'X-API-KEY': apiKey, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ q: `${name} suplemento fabricante`, gl: 'br', hl: 'pt-br', num: 6 }),
+        body: JSON.stringify({ q: `${name} suplemento fabricante`, gl: 'br', hl: 'pt-br', num: 4 }),
         signal: AbortSignal.timeout(10_000),
       });
-      if (!response.ok) throw new Error(`Pesquisa retornou HTTP ${response.status}.`);
+      if (!response.ok) {
+        const err = new Error(`Pesquisa retornou HTTP ${response.status}.`);
+        if ([400, 401, 402, 403].includes(response.status)) {
+          lastError = err;
+          break;
+        }
+        throw err;
+      }
       const data = (await response.json()) as { organic?: SearchResult[] };
       return (data.organic ?? []).flatMap((result) => {
         if (
@@ -80,7 +89,7 @@ async function mapConcurrent<T, R>(
 }
 
 function cacheKey(familyKey: string) {
-  return `catalog:pdf-import:enrichment:v1:${crypto.createHash('sha256').update(familyKey).digest('hex')}`;
+  return `catalog:pdf-import:enrichment:v2:${crypto.createHash('sha256').update(familyKey).digest('hex')}`;
 }
 
 export async function enrichImportedProducts(
@@ -128,9 +137,12 @@ export async function enrichImportedProducts(
   const openaiKey = process.env.OPENAI_API_KEY?.trim();
   if (openaiKey) {
     const openai = new OpenAI({ apiKey: openaiKey });
+    const batches: Array<typeof researched> = [];
     for (let index = 0; index < researched.length; index += 10) {
       const batch = researched.slice(index, index + 10).filter((item) => item.sources.length > 0);
-      if (batch.length === 0) continue;
+      if (batch.length > 0) batches.push(batch);
+    }
+    await mapConcurrent(batches, 4, async (batch) => {
       try {
         const completion = await openai.chat.completions.parse({
           model: process.env.OPENAI_PRODUCT_FACTS_MODEL?.trim() || 'gpt-4o-mini',
@@ -139,7 +151,7 @@ export async function enrichImportedProducts(
             {
               role: 'system',
               content:
-                'Classifique produtos de uma loja brasileira usando exclusivamente os resultados de pesquisa fornecidos. Ignore sabor, marca, peso e embalagem como categorias. primaryCategory é o tipo amplo (ex.: Whey Protein, Creatina, Snacks e Barrinhas, Acessórios); subtypeCategory é o subtipo confirmado (ex.: Whey Concentrado, Whey Isolado, Proteína da Carne). Reutilize exatamente o nome de uma categoria existente quando ela representar o conceito. Crie um nome canônico curto em português somente quando o tipo ou subtipo necessário não existir. Um produto em pó de 900g não é snack por conter Protein, Crush ou Cookies; barra, wafer, cookie e pipoca são snacks somente quando esse for o formato real. Não afirme Sem Lactose sem evidência explícita. A descrição deve ser factual e sustentada pelos trechos. sourceUrl deve apontar para a fonte usada. Se as fontes não identificarem o produto, use campos nulos e confidence=low.',
+                'Classifique produtos de uma loja brasileira usando exclusivamente os resultados de pesquisa fornecidos. Extraia também `brand` com a marca oficial do produto (ex.: Max Titanium, Integralmédica, Black Skull, Naturovos, Vitafor, Dux Nutrition, Nutrata, Adaptogen, Under Labz, FTW, Probiótica) quando confirmada nos resultados; se não houver certeza, use null em `brand`. Ignore sabor, marca, peso e embalagem como categorias. primaryCategory é o tipo amplo (ex.: Whey Protein, Creatina, Snacks e Barrinhas, Acessórios); subtypeCategory é o subtipo confirmado (ex.: Whey Concentrado, Whey Isolado, Proteína da Carne). Identifique também packaging como POTE, REFIL (pacote/pouch/stand-up) ou SACHE (sachê/dose única) quando houver evidência; caso contrário use null. Reutilize exatamente o nome de uma categoria existente quando ela representar o conceito. Crie um nome canônico curto em português somente quando o tipo ou subtipo necessário não existir. Um produto em pó de 900g não é snack por conter Protein, Crush ou Cookies; barra, wafer, cookie e pipoca são snacks somente quando esse for o formato real. Não afirme Sem Lactose sem evidência explícita. A descrição deve ser factual e sustentada pelos trechos. sourceUrl deve apontar para a fonte usada. Se as fontes não identificarem o produto, use campos nulos e confidence=low.',
             },
             {
               role: 'user',
@@ -165,7 +177,7 @@ export async function enrichImportedProducts(
       } catch (error) {
         logger.warn({ err: error }, 'PDF import product classification failed');
       }
-    }
+    });
   }
 
   return new Map(

@@ -22,14 +22,21 @@ export function centsToDecimalString(cents: number) {
   return `${sign}${Math.floor(absolute / 100)}.${String(absolute % 100).padStart(2, '0')}`;
 }
 
-export function calculateSaleTotals(itemTotalsCents: number[], discountCents: number) {
+export function calculateSaleTotals(
+  itemTotalsCents: number[],
+  discountCents: number,
+  shippingCents = 0,
+) {
   const subtotalCents = itemTotalsCents.reduce((total, itemTotal) => total + itemTotal, 0);
   if (discountCents > subtotalCents) {
     throw new AppError('O desconto não pode ser maior que o subtotal.', 400);
   }
-  const totalCents = subtotalCents - discountCents;
+  if (!Number.isSafeInteger(shippingCents) || shippingCents < 0) {
+    throw new AppError('O valor do frete é inválido.', 400);
+  }
+  const totalCents = subtotalCents + shippingCents - discountCents;
   if (totalCents <= 0) throw new AppError('O total da venda deve ser positivo.', 400);
-  return { subtotalCents, discountCents, totalCents };
+  return { subtotalCents, shippingCents, discountCents, totalCents };
 }
 
 export function calculateExpectedBalance(
@@ -105,4 +112,107 @@ export function validateAndTotalPayments(payments: PaymentInput[], totalCents: n
     throw new AppError('A soma dos pagamentos deve ser exatamente igual ao total da venda.', 400);
   }
   return normalized;
+}
+
+const VALID_DENOMINATIONS: Record<string, number> = {
+  '200': 20000,
+  '100': 10000,
+  '50': 5000,
+  '20': 2000,
+  '10': 1000,
+  '5': 500,
+  '2': 200,
+  '1': 100,
+  '0.50': 50,
+  '0.25': 25,
+  '0.10': 10,
+  '0.05': 5,
+};
+
+export function calculateBreakdownTotalCents(breakdown: Record<string, number>): number {
+  let totalCents = 0;
+  for (const [key, qty] of Object.entries(breakdown)) {
+    const unitCents = VALID_DENOMINATIONS[key];
+    if (!unitCents) {
+      throw new AppError(`Denominação de cédula/moeda inválida: ${key}.`, 400);
+    }
+    if (!Number.isInteger(qty) || qty < 0) {
+      throw new AppError('Quantidade de cédulas/moedas inválida.', 400);
+    }
+    totalCents += unitCents * qty;
+  }
+  return totalCents;
+}
+
+export type PaymentConferenceItem = {
+  expected: number;
+  counted: number;
+  difference: number;
+};
+
+export type PaymentConferenceSummary = {
+  cash: PaymentConferenceItem;
+  pix: PaymentConferenceItem;
+  debit: PaymentConferenceItem;
+  credit: PaymentConferenceItem;
+  totalExpected: number;
+  totalCounted: number;
+  totalDifference: number;
+  hasDiscrepancy: boolean;
+  blindClose: boolean;
+};
+
+function makeConferenceItem(expectedCents: number, countedCents: number): PaymentConferenceItem {
+  return {
+    expected: expectedCents / 100,
+    counted: countedCents / 100,
+    difference: (countedCents - expectedCents) / 100,
+  };
+}
+
+export function buildPaymentConference(input: {
+  expectedCashCents: number;
+  countedCashCents: number;
+  expectedPixCents: number;
+  countedPixCents: number;
+  expectedDebitCents: number;
+  countedDebitCents: number;
+  expectedCreditCents: number;
+  countedCreditCents: number;
+  blindClose: boolean;
+}): PaymentConferenceSummary {
+  const cash = makeConferenceItem(input.expectedCashCents, input.countedCashCents);
+  const pix = makeConferenceItem(input.expectedPixCents, input.countedPixCents);
+  const debit = makeConferenceItem(input.expectedDebitCents, input.countedDebitCents);
+  const credit = makeConferenceItem(input.expectedCreditCents, input.countedCreditCents);
+
+  const totalExpectedCents =
+    input.expectedCashCents +
+    input.expectedPixCents +
+    input.expectedDebitCents +
+    input.expectedCreditCents;
+  const totalCountedCents =
+    input.countedCashCents +
+    input.countedPixCents +
+    input.countedDebitCents +
+    input.countedCreditCents;
+  const totalDifferenceCents = totalCountedCents - totalExpectedCents;
+
+  const hasDiscrepancy =
+    input.countedCashCents !== input.expectedCashCents ||
+    input.countedPixCents !== input.expectedPixCents ||
+    input.countedDebitCents !== input.expectedDebitCents ||
+    input.countedCreditCents !== input.expectedCreditCents;
+
+  return {
+    cash,
+    pix,
+    debit,
+    credit,
+    totalExpected: totalExpectedCents / 100,
+    totalCounted: totalCountedCents / 100,
+    totalDifference: totalDifferenceCents / 100,
+    hasDiscrepancy,
+    blindClose: input.blindClose,
+  };
 }

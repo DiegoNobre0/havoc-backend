@@ -26,8 +26,16 @@ export async function posRoutes(app: FastifyInstance) {
     controller.current.bind(controller),
   );
   routes.get(
+    '/shipping-rules',
+    {
+      schema: { tags: ['PDV'], security: [{ bearerAuth: [] }] },
+    },
+    controller.shippingRules.bind(controller),
+  );
+  routes.get(
     '/sessions',
     {
+      preHandler: authorizeRoles(['ADMIN']),
       schema: { tags: ['PDV'], security: [{ bearerAuth: [] }], querystring: sessionsQuerySchema },
     },
     controller.sessions.bind(controller),

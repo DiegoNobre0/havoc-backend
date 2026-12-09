@@ -24,6 +24,10 @@ export const cashMovementSchema = z.object({
 
 export const closeSessionSchema = z.object({
   countedBalance: moneySchema.min(0),
+  countedPix: moneySchema.min(0).optional(),
+  countedDebit: moneySchema.min(0).optional(),
+  countedCredit: moneySchema.min(0).optional(),
+  countedBreakdown: z.record(z.string(), z.number().int().min(0).max(10000)).optional(),
   notes: z.string().trim().max(1000).optional(),
 });
 
@@ -41,19 +45,42 @@ const posPaymentSchema = z.object({
   authorizationCode: z.string().trim().min(1).max(100).optional(),
 });
 
-export const createSaleSchema = z.object({
-  customer: z
-    .object({
-      name: z.string().trim().min(1).max(150).optional(),
-      cpf: z.string().trim().min(1).max(20).optional(),
-      phone: z.string().trim().max(30).optional(),
-    })
-    .optional(),
-  items: z.array(saleItemSchema).min(1),
-  discount: moneySchema.min(0).optional(),
-  notes: z.string().trim().max(1000).optional(),
-  payments: z.array(posPaymentSchema).min(1).max(10),
-});
+export const createSaleSchema = z
+  .object({
+    customer: z
+      .object({
+        name: z.string().trim().min(1).max(150).optional(),
+        cpf: z.string().trim().min(1).max(20).optional(),
+        phone: z.string().trim().max(30).optional(),
+      })
+      .optional(),
+    items: z.array(saleItemSchema).min(1),
+    deliveryMethod: z.enum(['PICKUP', 'DELIVERY']).default('PICKUP'),
+    shippingRuleId: z.string().uuid().optional(),
+    shippingCost: moneySchema.min(0).optional(),
+    deliveryAddress: z.string().trim().max(300).optional(),
+    discount: moneySchema.min(0).optional(),
+    notes: z.string().trim().max(1000).optional(),
+    payments: z.array(posPaymentSchema).min(1).max(10),
+  })
+  .superRefine((data, context) => {
+    if (data.deliveryMethod === 'PICKUP') {
+      if (data.shippingRuleId !== undefined) {
+        context.addIssue({
+          code: 'custom',
+          path: ['shippingRuleId'],
+          message: 'Taxa de entrega não se aplica a retirada no balcão.',
+        });
+      }
+      if (data.shippingCost !== undefined && data.shippingCost > 0) {
+        context.addIssue({
+          code: 'custom',
+          path: ['shippingCost'],
+          message: 'Frete deve ser zero para retirada no balcão.',
+        });
+      }
+    }
+  });
 
 export type OpenSessionBody = z.infer<typeof openSessionSchema>;
 export type CashMovementBody = z.infer<typeof cashMovementSchema>;

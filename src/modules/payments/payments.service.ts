@@ -11,6 +11,9 @@ import { mapMercadoPagoStatus, mercadoPagoPaymentId } from './payments.utils.js'
 import { applyPaidPaymentStock } from './payments.inventory.js';
 import { deleteKeysByPattern } from '../../shared/redis/redis.js';
 import { isOrderFiscalTransitionBlocked } from '../orders/orders.service.js';
+import { FiscalService } from '../fiscal/fiscal.service.js';
+import { resolveRuleForPayment } from '../payment-fees/payment-fees.service.js';
+import { calculatePaymentFee } from '../payment-fees/payment-fees.utils.js';
 
 type MercadoPagoPayment = {
   id: string | number;
@@ -471,6 +474,60 @@ export class PaymentsService {
   ) {
     if (io) {
       io.to(`order_${order.id}`).emit('payment_confirmed', { orderId: order.id, status: 'PAID' });
+    }
+
+    try {
+      const feeMethod =
+        order.paymentMethod === 'PIX'
+          ? 'PIX'
+          : order.paymentMethod === 'CREDIT_CARD'
+            ? 'CREDIT_CARD'
+            : 'CASH';
+      const storefrontRules = await prisma.paymentFeeRule.findMany({
+        where: { channel: 'STOREFRONT', method: feeMethod, isActive: true },
+      });
+      const matchedRule = resolveRuleForPayment(
+        storefrontRules.map((rule) => ({
+          channel: rule.channel,
+          method: rule.method,
+          installments: rule.installments,
+          feePercent: Number(rule.feePercent),
+          fixedFee: Number(rule.fixedFee),
+          isActive: rule.isActive,
+        })),
+        'STOREFRONT',
+        feeMethod,
+        1,
+      );
+      const totalCents = Math.round(Number(order.total) * 100);
+      const fee = calculatePaymentFee(totalCents, matchedRule);
+      await prisma.order.update({
+        where: { id: order.id },
+        data: {
+          paymentFeeTotal: (fee.feeCents / 100).toFixed(2),
+          netTotal: (fee.netCents / 100).toFixed(2),
+        },
+      });
+    } catch {
+      // Cálculo de taxa não deve interromper a confirmação do pagamento.
+    }
+
+    let nfceAuthorized = false;
+    try {
+      const fiscalService = new FiscalService();
+      const fiscalDoc = await fiscalService.issue(order.id);
+      nfceAuthorized = fiscalDoc?.status === 'AUTHORIZED';
+    } catch (error) {
+      console.warn(
+        `[Fiscal] Emissão automática de NFC-e para pedido ${order.code} não concluída:`,
+        error instanceof Error ? error.message : error,
+      );
+    }
+
+    const isDeliveryOrder =
+      order.deliveryMethod === 'DELIVERY' || Boolean(order.deliveryAddress?.trim());
+
+    if (io && (!nfceAuthorized || isDeliveryOrder)) {
       io.to('loja_fisica').emit(
         'imprimir_cupom',
         orderPrintEvent(order, {

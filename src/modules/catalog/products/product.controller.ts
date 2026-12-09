@@ -115,7 +115,9 @@ export class ProductController {
       const data = await request.file();
 
       if (!data) {
-        return reply.status(400).send({ message: 'Nenhum PDF enviado.' });
+        return reply
+          .status(400)
+          .send({ message: 'Nenhum arquivo de inventário (PDF ou HTML) enviado.' });
       }
 
       const buffer = await data.toBuffer();
@@ -128,7 +130,7 @@ export class ProductController {
       });
     } catch (error) {
       console.error(error);
-      return reply.status(500).send({ message: 'Erro interno ao processar o PDF.' });
+      return reply.status(500).send({ message: 'Erro interno ao processar o inventário.' });
     }
   }
 

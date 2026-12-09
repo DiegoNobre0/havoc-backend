@@ -8,19 +8,15 @@ import { newOrderEvent, orderPrintEvent } from '../../shared/order-events.js';
 import { decrementOrderStock } from '../payments/payments.inventory.js';
 import { io } from '../../shared/socket/socket.js';
 import { PaymentsService } from '../payments/payments.service.js';
+import { CustomersService } from '../customers/customers.service.js';
 import type { CheckoutBody } from './storefront.schemas.js';
 
 const FALLBACK_SHIPPING_COST = new Prisma.Decimal(15);
-export const FREE_SHIPPING_THRESHOLD = new Prisma.Decimal(300);
-export const FREE_SHIPPING_MAX_REGION_COST = new Prisma.Decimal(15);
 
 export function calculateStorefrontShippingCost(
-  subtotal: Prisma.Decimal,
+  _subtotal: Prisma.Decimal,
   rulePrice: Prisma.Decimal,
 ): Prisma.Decimal {
-  if (rulePrice.lte(FREE_SHIPPING_MAX_REGION_COST) && subtotal.gte(FREE_SHIPPING_THRESHOLD)) {
-    return new Prisma.Decimal(0);
-  }
   return rulePrice;
 }
 const checkoutOrderInclude = Prisma.validator<Prisma.OrderInclude>()({
@@ -32,6 +28,7 @@ type CheckoutOrder = Prisma.OrderGetPayload<{ include: typeof checkoutOrderInclu
 
 export class StorefrontCheckoutService {
   private readonly paymentsService = new PaymentsService();
+  private readonly customersService = new CustomersService();
 
   async checkout(input: CheckoutBody, idempotencyKey?: string) {
     if (!idempotencyKey) return this.createCheckout(input);
@@ -73,7 +70,24 @@ export class StorefrontCheckoutService {
     const [products, kits] = await Promise.all([
       prisma.product.findMany({
         where: { id: { in: productIds }, isActive: true, deletedAt: null },
-        select: { id: true, name: true, price: true, stock: true },
+        select: {
+          id: true,
+          name: true,
+          price: true,
+          stock: true,
+          sku: true,
+          barcodes: { where: { isPrimary: true }, take: 1, select: { code: true } },
+          fiscalStatus: true,
+          fiscalProfile: true,
+          ncm: true,
+          cest: true,
+          cfop: true,
+          origin: true,
+          csosn: true,
+          pisCst: true,
+          cofinsCst: true,
+          taxableUnit: true,
+        },
       }),
       prisma.kit.findMany({
         where: { id: { in: kitIds }, isActive: true, deletedAt: null },
@@ -114,6 +128,19 @@ export class StorefrontCheckoutService {
           totalPrice: product.price.mul(item.quantity),
           productId: product.id,
           kitId: null,
+          fiscalStatus: product.fiscalStatus,
+          fiscalProfile: product.fiscalProfile,
+          fiscalProductCode: product.sku ?? product.id,
+          fiscalDescription: product.name,
+          fiscalGtin: product.barcodes[0]?.code ?? null,
+          fiscalNcm: product.ncm,
+          fiscalCest: product.cest,
+          fiscalCfop: product.cfop,
+          fiscalOrigin: product.origin,
+          fiscalCsosn: product.csosn,
+          fiscalPisCst: product.pisCst,
+          fiscalCofinsCst: product.cofinsCst,
+          fiscalTaxableUnit: product.taxableUnit,
         };
       }
 
@@ -187,11 +214,30 @@ export class StorefrontCheckoutService {
     const code = `HAV-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
     const initialStatus =
       input.paymentMethod === 'CASH' ? ('CONFIRMED' as const) : ('PENDING' as const);
+    const deliveryInputAddress =
+      input.delivery.method === 'DELIVERY' ? input.delivery.address : undefined;
+
     const order = await prisma.$transaction(async (transaction) => {
+      const customerId = await this.customersService.upsertCustomerFromOrder(transaction, {
+        name: input.customer.name,
+        phone: input.customer.phone,
+        cpf: input.customer.cpf,
+        email: input.customer.email,
+        street: deliveryInputAddress?.street,
+        number: deliveryInputAddress?.number,
+        complement: deliveryInputAddress?.complement,
+        neighborhood: deliveryInputAddress?.neighborhood,
+        city: deliveryInputAddress?.city,
+        state: deliveryInputAddress?.state,
+        reference: deliveryInputAddress?.reference,
+        saveData: input.customer.saveData,
+      });
+
       const createdOrder = await transaction.order.create({
         data: {
           code,
           status: initialStatus,
+          customerId,
           customerName: input.customer.name,
           customerPhone: input.customer.phone,
           customerCpf: input.customer.cpf,
@@ -211,6 +257,23 @@ export class StorefrontCheckoutService {
               totalPrice: item.totalPrice,
               productId: item.productId,
               kitId: item.kitId,
+              ...(item.productId
+                ? {
+                    fiscalStatus: item.fiscalStatus,
+                    fiscalProfile: item.fiscalProfile,
+                    fiscalProductCode: item.fiscalProductCode,
+                    fiscalDescription: item.fiscalDescription,
+                    fiscalGtin: item.fiscalGtin,
+                    fiscalNcm: item.fiscalNcm,
+                    fiscalCest: item.fiscalCest,
+                    fiscalCfop: item.fiscalCfop,
+                    fiscalOrigin: item.fiscalOrigin,
+                    fiscalCsosn: item.fiscalCsosn,
+                    fiscalPisCst: item.fiscalPisCst,
+                    fiscalCofinsCst: item.fiscalCofinsCst,
+                    fiscalTaxableUnit: item.fiscalTaxableUnit,
+                  }
+                : {}),
             })),
           },
           statusHistory: {

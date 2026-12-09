@@ -11,8 +11,12 @@ import { AppError } from '../../shared/errors/AppError.js';
 export class PosController {
   private readonly service = new PosService();
 
-  async current(_request: FastifyRequest, reply: FastifyReply) {
-    return reply.send(await this.service.getCurrentSession());
+  async current(request: FastifyRequest, reply: FastifyReply) {
+    return reply.send(await this.service.getCurrentSession(request.user.role));
+  }
+
+  async shippingRules(_request: FastifyRequest, reply: FastifyReply) {
+    return reply.send(await this.service.listShippingRules());
   }
 
   async sessions(request: FastifyRequest, reply: FastifyReply) {
@@ -45,7 +49,12 @@ export class PosController {
   async close(request: FastifyRequest, reply: FastifyReply) {
     const { id } = request.params as { id: string };
     return reply.send(
-      await this.service.closeSession(id, request.body as CloseSessionBody, request.user.sub),
+      await this.service.closeSession(
+        id,
+        request.body as CloseSessionBody,
+        request.user.sub,
+        request.user.role,
+      ),
     );
   }
 
