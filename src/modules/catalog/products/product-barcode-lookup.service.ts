@@ -11,11 +11,13 @@ import {
   canonicalizeBrand,
   ensureBrandInProductName,
   extractSizeAndFlavorFromName,
+  normalizeProteinCategories,
 } from './product-import.utils.js';
 import { fetchPublicSourceDocument } from '../productFacts/product-facts.service.js';
 import { isValidGtin } from './stock.utils.js';
+import { searchWebImages, searchWebOrganic } from '../../../shared/services/web-search.service.js';
 
-const BARCODE_CACHE_PREFIX = 'catalog:barcode-lookup:v6:';
+const BARCODE_CACHE_PREFIX = 'catalog:barcode-lookup:v7:';
 const BARCODE_CACHE_TTL_SECONDS = 24 * 60 * 60;
 
 const photoCandidateCheckSchema = z.object({
@@ -257,16 +259,196 @@ function formatNutrientAmount(value: unknown, unit: string): string | null {
   return null;
 }
 
+function parseServingGrams(servingSize: string | null | undefined): number | null {
+  if (!servingSize) return null;
+  const match = servingSize.match(/(\d+(?:[.,]\d+)?)\s*(?:g|gr|gramas|ml)\b/i);
+  if (!match?.[1]) return null;
+  const val = Number(match[1].replace(',', '.'));
+  return Number.isFinite(val) && val > 0 ? val : null;
+}
+
+function parsePackageGrams(
+  sizeLabel: string | null | undefined,
+  name: string | null | undefined,
+): number | null {
+  const source = `${sizeLabel ?? ''} ${name ?? ''}`;
+  const kgMatch = source.match(/(\d+(?:[.,]\d+)?)\s*kg\b/i);
+  if (kgMatch?.[1]) {
+    const val = Number(kgMatch[1].replace(',', '.'));
+    if (Number.isFinite(val) && val > 0) return val * 1000;
+  }
+  const gMatch = source.match(/(\d+(?:[.,]\d+)?)\s*g\b/i);
+  if (gMatch?.[1]) {
+    const val = Number(gMatch[1].replace(',', '.'));
+    if (Number.isFinite(val) && val >= 50) return val;
+  }
+  return null;
+}
+
+function inferUnitForNutrient(nutrient: string): string {
+  const norm = nutrient.toLowerCase();
+  if (/energ|calor|kcal/i.test(norm)) return 'kcal';
+  if (
+    /s[oó]dio|cafe[ií]na|ferro|zinco|c[aá]lcio|magn[eé]sio|pot[aá]ssio|vitamina\s*c|b1|b2|b3|b5|b6/i.test(
+      norm,
+    )
+  ) {
+    return 'mg';
+  }
+  if (/vitamina\s*[ad]|b12|biotina|sel[eê]nio|cromo|[aá]cido\s*f[oó]lico/i.test(norm)) return 'mcg';
+  return 'g';
+}
+
+function parseAmountInGrams(amount: string): number | null {
+  const m = amount.match(/(\d+(?:[.,]\d+)?)\s*(kg|mg|mcg|µg|g)\b/i);
+  if (!m?.[1] || !m?.[2]) return null;
+  const num = Number(m[1].replace(',', '.'));
+  if (!Number.isFinite(num)) return null;
+  const unit = m[2].toLowerCase();
+  if (unit === 'kg') return num * 1000;
+  if (unit === 'g') return num;
+  if (unit === 'mg') return num / 1000;
+  return num / 1_000_000;
+}
+
+export function sanitizeNutritionFactsPayload(input: {
+  nutritionFacts: NutritionRow[] | null | undefined;
+  servingSize: string | null | undefined;
+  servingsPerContainer: string | null | undefined;
+  sizeLabel?: string | null;
+  name?: string | null;
+}): {
+  nutritionFacts: NutritionRow[] | null;
+  servingSize: string | null;
+  servingsPerContainer: string | null;
+} {
+  let servingSize = cleanOptionalText(input.servingSize);
+  if (servingSize) {
+    servingSize = servingSize.replace(/^por[çc][aã]o\s*(?:de\s*)?/i, '').trim() || null;
+  }
+
+  let servingsPerContainer = cleanOptionalText(input.servingsPerContainer);
+  const servingGrams = parseServingGrams(servingSize);
+  const packageGrams = parsePackageGrams(input.sizeLabel, input.name);
+
+  if (packageGrams && servingGrams && servingGrams >= 2 && packageGrams > servingGrams) {
+    const expectedServings = Math.round(packageGrams / servingGrams);
+    const currentNumMatch = servingsPerContainer?.match(/(\d+(?:[.,]\d+)?)/);
+    const currentNum = currentNumMatch?.[1] ? Number(currentNumMatch[1].replace(',', '.')) : null;
+    if (
+      !currentNum ||
+      !Number.isFinite(currentNum) ||
+      currentNum <= 0 ||
+      Math.abs(currentNum - expectedServings) / expectedServings > 0.25
+    ) {
+      servingsPerContainer = String(expectedServings);
+    }
+  }
+
+  const rawRows = Array.isArray(input.nutritionFacts) ? input.nutritionFacts : [];
+  const cleanedRows: NutritionRow[] = [];
+
+  for (const row of rawRows) {
+    const nutrient = cleanOptionalText(row?.nutrient);
+    const rawAmount =
+      typeof row?.amount === 'object' && row?.amount !== null && 'value' in row.amount
+        ? `${row.amount.value} ${row.amount.unit}`
+        : row?.amount;
+    let amount = cleanOptionalText(rawAmount);
+    if (!nutrient || !amount) continue;
+    amount = amount.replace(/[≈~]/g, '').replace(/\s+/g, ' ').trim();
+    if (/^(?:-|n\/a|na|nd|null|undefined)$/i.test(amount)) continue;
+
+    if (/^\d+(?:[.,]\d+)?$/.test(amount)) {
+      amount = `${amount} ${inferUnitForNutrient(nutrient)}`;
+    }
+
+    let dailyValuePercent: number | null = null;
+    const rawDv: unknown = row?.dailyValuePercent;
+    if (typeof rawDv === 'number' && Number.isFinite(rawDv)) {
+      dailyValuePercent = rawDv;
+    } else if (typeof rawDv === 'string') {
+      const cleanedDv = rawDv.replace(/[%≈~\s]/g, '').replace(',', '.');
+      const parsedDv = Number(cleanedDv);
+      if (cleanedDv.length > 0 && Number.isFinite(parsedDv)) {
+        dailyValuePercent = parsedDv;
+      }
+    }
+
+    cleanedRows.push({
+      nutrient,
+      amount,
+      dailyValuePercent,
+    });
+  }
+
+  if (cleanedRows.length === 0) {
+    return {
+      nutritionFacts: null,
+      servingSize,
+      servingsPerContainer,
+    };
+  }
+
+  // Validação física: evita que tabelas de 100g sejam gravadas como porção de 30g ou tenham macros absurdos
+  if (servingGrams && servingGrams > 0) {
+    let macroGramsSum = 0;
+    let kcalValue = 0;
+    for (const row of cleanedRows) {
+      const lower = row.nutrient.toLowerCase();
+      const amountText =
+        typeof row.amount === 'string' ? row.amount : `${row.amount.value} ${row.amount.unit}`;
+      if (/energ|calor/i.test(lower)) {
+        const kcalMatch = amountText.match(/(\d+(?:[.,]\d+)?)\s*kcal/i);
+        if (kcalMatch?.[1]) {
+          kcalValue = Number(kcalMatch[1].replace(',', '.'));
+        }
+      } else if (
+        /(prote[ií]na|carboidrato|gordura\s*tota|lip[ií]deo|fibra)/i.test(lower) &&
+        !/saturada|trans/i.test(lower)
+      ) {
+        const g = parseAmountInGrams(amountText);
+        if (g !== null) macroGramsSum += g;
+      }
+    }
+
+    if (macroGramsSum > servingGrams * 1.2 || (servingGrams <= 60 && kcalValue > 500)) {
+      return {
+        nutritionFacts: null,
+        servingSize,
+        servingsPerContainer,
+      };
+    }
+  }
+
+  return {
+    nutritionFacts: cleanedRows,
+    servingSize,
+    servingsPerContainer,
+  };
+}
+
 function pickNutrimentValue(
   nutriments: Record<string, unknown>,
   baseKey: string,
   preferServing: boolean,
+  servingScaleFactor: number | null,
 ): unknown {
   if (preferServing && nutriments[`${baseKey}_serving`] !== undefined) {
     return nutriments[`${baseKey}_serving`];
   }
   if (nutriments[`${baseKey}_100g`] !== undefined) {
-    return nutriments[`${baseKey}_100g`];
+    const val100 = nutriments[`${baseKey}_100g`];
+    if (servingScaleFactor !== null && typeof val100 === 'number' && Number.isFinite(val100)) {
+      return Number((val100 * servingScaleFactor).toFixed(2));
+    }
+    if (servingScaleFactor !== null && typeof val100 === 'string') {
+      const num = Number(val100.replace(',', '.'));
+      if (Number.isFinite(num)) {
+        return Number((num * servingScaleFactor).toFixed(2));
+      }
+    }
+    return val100;
   }
   return nutriments[baseKey];
 }
@@ -365,8 +547,23 @@ export function normalizeOpenFoodFactsProduct(
       : null;
 
   const nutritionFacts: NutritionRow[] = [];
+  let effectiveServingSize = servingSize;
   if (nutriments) {
     const preferServing = Boolean(servingSize);
+    const hasAnyServingValue =
+      preferServing &&
+      ['energy-kcal_serving', 'proteins_serving', 'carbohydrates_serving', 'fat_serving'].some(
+        (k) => nutriments[k] !== undefined,
+      );
+    const parsedServingGrams = parseServingGrams(servingSize);
+    const servingScaleFactor =
+      preferServing && !hasAnyServingValue && parsedServingGrams && parsedServingGrams <= 300
+        ? parsedServingGrams / 100
+        : null;
+    if (preferServing && !hasAnyServingValue && servingScaleFactor === null) {
+      effectiveServingSize = '100g';
+    }
+
     const nutrientMap: Array<{ key: string; label: string; defaultUnit: string }> = [
       { key: 'energy-kcal', label: 'Valor energético', defaultUnit: 'kcal' },
       { key: 'proteins', label: 'Proteínas', defaultUnit: 'g' },
@@ -379,7 +576,7 @@ export function normalizeOpenFoodFactsProduct(
     ];
 
     for (const entry of nutrientMap) {
-      const rawValue = pickNutrimentValue(nutriments, entry.key, preferServing);
+      const rawValue = pickNutrimentValue(nutriments, entry.key, preferServing, servingScaleFactor);
       const unitFromApi = cleanOptionalText(nutriments[`${entry.key}_unit`]);
       const unit = unitFromApi ?? entry.defaultUnit;
       const amount = formatNutrientAmount(rawValue, unit);
@@ -393,7 +590,16 @@ export function normalizeOpenFoodFactsProduct(
     }
   }
 
-  const hasUsefulData = Boolean(name || brand || ingredients || nutritionFacts.length > 0);
+  const sanitizedOff = sanitizeNutritionFactsPayload({
+    nutritionFacts,
+    servingSize: effectiveServingSize ?? (nutritionFacts.length > 0 ? '100g' : null),
+    servingsPerContainer: null,
+    sizeLabel,
+    name,
+  });
+
+  const finalOffNutrition = sanitizedOff.nutritionFacts ?? [];
+  const hasUsefulData = Boolean(name || brand || ingredients || finalOffNutrition.length > 0);
   const sourceUrl = `https://world.openfoodfacts.org/product/${encodeURIComponent(code)}`;
 
   return {
@@ -403,7 +609,7 @@ export function normalizeOpenFoodFactsProduct(
     sourceUrl: hasUsefulData ? sourceUrl : null,
     sourceTitle: name ? `${name} — Open Food Facts` : null,
     manufacturerDomain: hasUsefulData ? 'world.openfoodfacts.org' : null,
-    confidence: name && nutritionFacts.length > 0 ? 'HIGH' : hasUsefulData ? 'MEDIUM' : 'LOW',
+    confidence: name && finalOffNutrition.length > 0 ? 'HIGH' : hasUsefulData ? 'MEDIUM' : 'LOW',
     message: hasUsefulData
       ? 'Dados encontrados na base aberta Open Food Facts.'
       : 'Produto não encontrado na base Open Food Facts.',
@@ -418,13 +624,13 @@ export function normalizeOpenFoodFactsProduct(
     },
     labelFacts: {
       manufacturer: brand,
-      servingSize: servingSize ?? (nutritionFacts.length > 0 ? '100g' : null),
-      servingsPerContainer: null,
+      servingSize: sanitizedOff.servingSize,
+      servingsPerContainer: sanitizedOff.servingsPerContainer,
       usageInstructions: null,
       ingredients,
       allergenStatement,
       warnings: null,
-      nutritionFacts: nutritionFacts.length > 0 ? nutritionFacts : null,
+      nutritionFacts: sanitizedOff.nutritionFacts,
     },
   };
 }
@@ -484,40 +690,21 @@ export class ProductBarcodeLookupService {
   }
 
   private async searchWebByBarcode(code: string) {
-    const serperKey = process.env.SERPER_API_KEY?.trim();
-    if (!serperKey) return [];
-
     try {
       const results = await this.runSerperTextQuery(
         `"${code}" suplemento OR whey OR creatina OR produto`,
       );
       if (results.length > 0) return results;
-      return await this.runSerperTextQuery(`"${code}"`);
+      const fallbackWithKeyword = await this.runSerperTextQuery(`${code} suplemento`);
+      if (fallbackWithKeyword.length > 0) return fallbackWithKeyword;
+      return await this.runSerperTextQuery(`${code}`);
     } catch {
       return [];
     }
   }
 
   private async runSerperTextQuery(q: string) {
-    const serperKey = process.env.SERPER_API_KEY?.trim();
-    if (!serperKey) return [];
-    const response = await axios.post<{ organic?: SerperOrganicResult[] }>(
-      'https://google.serper.dev/search',
-      { q, gl: 'br', hl: 'pt-br', num: 6 },
-      {
-        timeout: 8_000,
-        headers: { 'X-API-KEY': serperKey, 'Content-Type': 'application/json' },
-      },
-    );
-
-    return (response.data.organic ?? [])
-      .filter(
-        (item): item is { link: string; title: string; snippet: string } =>
-          typeof item.link === 'string' &&
-          typeof item.title === 'string' &&
-          typeof item.snippet === 'string',
-      )
-      .slice(0, 6);
+    return searchWebOrganic(q, { limit: 6 });
   }
 
   private async searchWithOpenAiWeb(query: string): Promise<{
@@ -581,9 +768,6 @@ export class ProductBarcodeLookupService {
     code: string,
     productName?: string | null,
   ): Promise<string | null> {
-    const serperKey = process.env.SERPER_API_KEY?.trim();
-    if (!serperKey) return null;
-
     const cleanName = productName?.trim();
     const query = cleanName
       ? /\b(?:refil|sach[eê]|pote)\b/i.test(cleanName)
@@ -591,25 +775,8 @@ export class ProductBarcodeLookupService {
         : `${cleanName} suplemento pote fundo branco`
       : `"${code}" suplemento`;
 
-    try {
-      const response = await axios.post<{ images?: Array<{ imageUrl?: unknown }> }>(
-        'https://google.serper.dev/images',
-        { q: query, gl: 'br', hl: 'pt-br', num: 5 },
-        {
-          timeout: 6_000,
-          headers: { 'X-API-KEY': serperKey, 'Content-Type': 'application/json' },
-        },
-      );
-      for (const img of response.data.images ?? []) {
-        if (typeof img.imageUrl === 'string' && /^https?:\/\//i.test(img.imageUrl)) {
-          return img.imageUrl;
-        }
-      }
-      return null;
-    } catch (error) {
-      console.error('enrichWithAi error:', error);
-      return null;
-    }
+    const urls = await searchWebImages(query, { limit: 5 });
+    return urls[0] ?? null;
   }
 
   private async fetchOgImageCandidates(sourceUrls: string[]): Promise<string[]> {
@@ -687,6 +854,9 @@ export class ProductBarcodeLookupService {
     };
 
     addCandidate(input.initialImageUrl);
+    if (/^\d{8,14}$/.test(input.code.trim())) {
+      addCandidate(`https://cdn-cosmos.bluesoft.com.br/products/${input.code.trim()}`);
+    }
     if (input.sourceUrls?.length) {
       const ogImgs = await this.fetchOgImageCandidates(input.sourceUrls);
       for (const u of ogImgs) addCandidate(u);
@@ -727,11 +897,30 @@ export class ProductBarcodeLookupService {
           .split(';')[0]!
           .trim()
           .toLowerCase();
-        if (!ct.startsWith('image/') || ct.includes('svg') || ct.includes('gif')) continue;
+        const isGenericBinary = ct === '' || ct === 'application/octet-stream';
+        if (
+          (!ct.startsWith('image/') && !isGenericBinary) ||
+          ct.includes('svg') ||
+          ct.includes('gif')
+        ) {
+          continue;
+        }
         const raw = Buffer.from(res.data);
         if (raw.byteLength < 3_000) continue;
-        const meta = await sharp(raw).metadata();
-        if (!meta.width || !meta.height || meta.width < 200 || meta.height < 200) continue;
+        const meta = await sharp(raw)
+          .metadata()
+          .catch(() => null);
+        if (
+          !meta ||
+          !meta.format ||
+          !['jpeg', 'png', 'webp'].includes(meta.format) ||
+          !meta.width ||
+          !meta.height ||
+          meta.width < 200 ||
+          meta.height < 200
+        ) {
+          continue;
+        }
 
         if (!openai) return candidateUrl;
 
@@ -984,7 +1173,7 @@ export class ProductBarcodeLookupService {
               '2) Extraia o máximo possível de dados reais presentes em openFoodFacts e webPages: servingSize (porção — evite "115 g" ou peso total do pote se houver porção real na web), servingsPerContainer (rendimento / porções por embalagem), usageInstructions (modo de uso / como tomar completo e claro em PT-BR), ingredients, allergenStatement (traduza tags como "en:eggs", "en:milk", "en:soybeans", "en:gluten" para português claro, ex: "Contém ovos."), warnings e nutritionFacts (em português, incluindo dailyValuePercent quando houver).',
               '3) Se não houver evidência suficiente para identificar com segurança o produto, retorne found: false.',
               '4) Em description, gere uma descrição comercial clara e objetiva em português (2 a 3 frases) destacando para que serve o produto e seu diferencial, sem promessas médicas.',
-              '5) Em suggestedCategoryName, escolha exatamente um nome da lista availableCategories se algum fizer sentido; caso contrário, retorne null.',
+              '5) Em suggestedCategoryName, escolha exatamente um nome da lista availableCategories se algum fizer sentido; caso contrário, retorne null. NUNCA sugira "Whey Protein" para Albumina/Proteína do Ovo, Beef Protein/Proteína da Carne, Proteína Vegana ou Hipercalórico; para Whey real, prefira o subtipo exato (Whey Concentrado, Whey Isolado, Whey Hidrolisado, Whey 3W / Blend ou Whey Sem Lactose).',
               '6) Extraia sizeLabel (ex: "900g", "1kg", "90 Cápsulas", "300g", "500ml") e flavor (ex: "Chocolate", "Baunilha", "Natural", "Sem Sabor") quando identificados no nome ou evidências.',
               '7) Em suggestedNcm, informe o código NCM brasileiro de 8 dígitos mais adequado ao produto (ex: "21069030" para suplementos alimentares, "20081100" para pasta de amendoim, "22029900" para bebidas energéticas, "39241000" para coqueteleiras, "61091000" para camisetas) para venda varejista no Simples Nacional (ME - Bahia).',
               '8) Em packaging, SOMENTE classifique como "REFIL", "SACHE" ou "POTE" se houver menção ou evidência explícita da embalagem (ex: refil, pouch, pacote, sachê, pote). Se a embalagem NÃO estiver confirmada nas evidências, retorne packaging: null e nunca invente "POTE" ou "REFIL" no nome.',
@@ -1067,6 +1256,25 @@ export class ProductBarcodeLookupService {
           : off?.labelFacts.servingSize) ??
         null;
 
+      const normalizedSuggestedCategories = normalizeProteinCategories({
+        name: formattedName ?? rawProductName ?? '',
+        description: parsed.description ?? off?.product.description ?? null,
+        ingredients: parsed.ingredients ?? off?.labelFacts.ingredients ?? null,
+        allergenStatement: parsed.allergenStatement ?? off?.labelFacts.allergenStatement ?? null,
+        categories: parsed.suggestedCategoryName ? [parsed.suggestedCategoryName] : [],
+      });
+      const resolvedSuggestedCategoryName =
+        normalizedSuggestedCategories[0] ?? parsed.suggestedCategoryName ?? null;
+
+      const sanitizedAi = sanitizeNutritionFactsPayload({
+        nutritionFacts: finalNutrition,
+        servingSize: resolvedServingSize,
+        servingsPerContainer:
+          parsed.servingsPerContainer ?? off?.labelFacts.servingsPerContainer ?? null,
+        sizeLabel: resolvedSizeLabel,
+        name: formattedName ?? rawProductName ?? null,
+      });
+
       return {
         code: params.code,
         found: true,
@@ -1080,7 +1288,7 @@ export class ProductBarcodeLookupService {
           null,
         manufacturerDomain: domain,
         confidence:
-          finalNutrition && parsed.usageInstructions
+          sanitizedAi.nutritionFacts && parsed.usageInstructions
             ? 'HIGH'
             : off || params.webPages?.length
               ? 'MEDIUM'
@@ -1094,22 +1302,20 @@ export class ProductBarcodeLookupService {
           sizeLabel: resolvedSizeLabel,
           flavor: resolvedFlavor,
           description: parsed.description ?? off?.product.description ?? null,
-          suggestedCategoryName: parsed.suggestedCategoryName ?? null,
+          suggestedCategoryName: resolvedSuggestedCategoryName,
           imageUrl: off?.product.imageUrl ?? null,
         },
         fiscal: inferSimplesNacionalFiscal({
           name: formattedName,
-          categoryName: parsed.suggestedCategoryName ?? null,
+          categoryName: resolvedSuggestedCategoryName,
           description: parsed.description ?? off?.product.description ?? null,
           suggestedNcm: parsed.suggestedNcm ?? null,
           suggestedCest: parsed.suggestedCest ?? null,
         }),
         labelFacts: {
           manufacturer: resolvedBrand ?? off?.labelFacts.manufacturer ?? null,
-          servingSize: cleanOptionalText(resolvedServingSize),
-          servingsPerContainer: cleanOptionalText(
-            parsed.servingsPerContainer ?? off?.labelFacts.servingsPerContainer ?? null,
-          ),
+          servingSize: sanitizedAi.servingSize,
+          servingsPerContainer: sanitizedAi.servingsPerContainer,
           usageInstructions: cleanOptionalText(
             parsed.usageInstructions ?? off?.labelFacts.usageInstructions ?? null,
           ),
@@ -1121,7 +1327,7 @@ export class ProductBarcodeLookupService {
             parsed.warnings && parsed.warnings.length > 0
               ? parsed.warnings
               : (off?.labelFacts.warnings ?? null),
-          nutritionFacts: finalNutrition,
+          nutritionFacts: sanitizedAi.nutritionFacts,
         },
       };
     } catch (error) {
@@ -1321,7 +1527,7 @@ export class ProductBarcodeLookupService {
         manufacturerDomain: null,
         confidence: 'LOW',
         message:
-          'Não encontramos este código nas bases gratuitas. Preencha os dados manualmente ou informe o domínio do fabricante para sincronizar o rótulo.',
+          'Não encontramos este código de barras na internet nem nas bases públicas. Preencha os dados manualmente.',
         product: {
           name: null,
           brand: null,

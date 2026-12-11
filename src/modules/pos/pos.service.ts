@@ -20,7 +20,14 @@ import {
   centsToDecimalString,
   toMoneyCents,
   validateAndTotalPayments,
+  type PaymentConferenceSummary,
 } from './pos.utils.js';
+import {
+  buildCashClosingPrintPayload,
+  buildCashOpeningPrintPayload,
+  summarizeCashSessionOrders,
+  type CashPrintOrderSummary,
+} from './cash-session-print.utils.js';
 import { CustomersService } from '../customers/customers.service.js';
 import { resolveRuleForPayment } from '../payment-fees/payment-fees.service.js';
 import { calculatePaymentFee } from '../payment-fees/payment-fees.utils.js';
@@ -28,7 +35,7 @@ import { calculatePaymentFee } from '../payment-fees/payment-fees.utils.js';
 const sessionInclude = Prisma.validator<Prisma.CashSessionInclude>()({
   openedBy: { select: { id: true, name: true } },
   closedBy: { select: { id: true, name: true } },
-  movements: { select: { type: true, amount: true } },
+  movements: { select: { type: true, amount: true, changeAmount: true, createdAt: true } },
 });
 
 const saleInclude = Prisma.validator<Prisma.OrderInclude>()({
@@ -66,8 +73,11 @@ export class PosService {
         include: sessionInclude,
       }),
     ]);
+    const ordersBySession = await this.loadSessionOrdersMap(sessions.map((s) => s.id));
     return {
-      data: sessions.map((session) => this.formatSession(session)),
+      data: sessions.map((session) =>
+        this.formatSession(session, { orders: ordersBySession.get(session.id) ?? [] }),
+      ),
       meta: { total, page, limit, totalPages: Math.ceil(total / limit) },
     };
   }
@@ -97,7 +107,20 @@ export class PosService {
           include: sessionInclude,
         });
       });
-      return this.formatSession(session);
+      const formatted = this.formatSession(session);
+      if (io) {
+        io.to('loja_fisica').emit(
+          'imprimir_caixa',
+          buildCashOpeningPrintPayload({
+            id: session.id,
+            openedAt: session.openedAt,
+            openingBalance: Number(session.openingBalance),
+            notes: session.notes,
+            openedBy: session.openedBy,
+          }),
+        );
+      }
+      return formatted;
     } catch (error) {
       if (this.isUniqueError(error))
         throw new AppError('Já existe uma sessão de caixa aberta.', 409);
@@ -188,9 +211,116 @@ export class PosService {
         include: sessionInclude,
       });
     });
-    return this.formatSession(session, {
+    const hideExpected = userRole !== undefined && userRole !== 'ADMIN';
+    const ordersBySession = hideExpected
+      ? new Map<string, CashPrintOrderSummary[]>()
+      : await this.loadSessionOrdersMap([session.id]);
+    const formatted = this.formatSession(session, {
+      hideExpected,
+      orders: ordersBySession.get(session.id) ?? [],
+    });
+    await this.emitCashClosingPrint(session.id, userRole).catch(() => undefined);
+    return formatted;
+  }
+
+  async printSession(sessionId: string, kind: 'opening' | 'closing', userRole?: string) {
+    const session = await prisma.cashSession.findUnique({
+      where: { id: sessionId },
+      include: sessionInclude,
+    });
+    if (!session) throw new AppError('Sessão de caixa não encontrada.', 404);
+
+    if (kind === 'opening') {
+      const payload = buildCashOpeningPrintPayload({
+        id: session.id,
+        openedAt: session.openedAt,
+        openingBalance: Number(session.openingBalance),
+        notes: session.notes,
+        openedBy: session.openedBy,
+      });
+      if (io) io.to('loja_fisica').emit('imprimir_caixa', payload);
+      return { printed: true, payload };
+    }
+
+    if (session.status !== 'CLOSED' || !session.closedAt) {
+      throw new AppError('Feche o caixa antes de imprimir a nota de fechamento.', 409);
+    }
+
+    const payload = await this.emitCashClosingPrint(session.id, userRole);
+    return { printed: true, payload };
+  }
+
+  private async emitCashClosingPrint(sessionId: string, userRole?: string) {
+    const [session, orders, movements] = await Promise.all([
+      prisma.cashSession.findUnique({ where: { id: sessionId }, include: sessionInclude }),
+      prisma.order.findMany({
+        where: { cashSessionId: sessionId },
+        select: {
+          status: true,
+          subtotal: true,
+          shippingCost: true,
+          discount: true,
+          total: true,
+          paymentFeeTotal: true,
+          netTotal: true,
+          items: { select: { quantity: true } },
+          posPayments: { select: { method: true, amount: true } },
+        },
+      }),
+      prisma.cashMovement.findMany({
+        where: { sessionId },
+        orderBy: { createdAt: 'asc' },
+        include: { user: { select: { name: true } } },
+      }),
+    ]);
+
+    if (!session || !session.closedAt) return null;
+
+    const payload = buildCashClosingPrintPayload({
+      session: {
+        id: session.id,
+        openedAt: session.openedAt,
+        closedAt: session.closedAt,
+        openingBalance: Number(session.openingBalance),
+        expectedBalance: session.expectedBalance === null ? null : Number(session.expectedBalance),
+        countedBalance: Number(session.countedBalance ?? 0),
+        difference: session.difference === null ? null : Number(session.difference),
+        countedBreakdown: (session.countedBreakdown as Record<string, number> | null) ?? null,
+        paymentConference: (session.paymentConference as PaymentConferenceSummary | null) ?? null,
+        notes: session.notes,
+        openedBy: session.openedBy,
+        closedBy: session.closedBy,
+      },
+      orders: orders.map((order) => ({
+        status: order.status,
+        subtotal: Number(order.subtotal),
+        shippingCost: Number(order.shippingCost),
+        discount: Number(order.discount),
+        total: Number(order.total),
+        paymentFeeTotal: Number(order.paymentFeeTotal),
+        netTotal: Number(order.netTotal),
+        itemsCount: order.items.reduce((sum, item) => sum + item.quantity, 0),
+        posPayments: order.posPayments.map((payment) => ({
+          method: payment.method,
+          amount: Number(payment.amount),
+        })),
+      })),
+      movements: movements.map((mov) => ({
+        type: mov.type,
+        amount: Number(mov.amount),
+        amountTendered: mov.amountTendered === null ? null : Number(mov.amountTendered),
+        changeAmount: mov.changeAmount === null ? null : Number(mov.changeAmount),
+        description: mov.description,
+        createdAt: mov.createdAt,
+        userName: mov.user?.name ?? null,
+      })),
       hideExpected: userRole !== undefined && userRole !== 'ADMIN',
     });
+
+    if (io) {
+      io.to('loja_fisica').emit('imprimir_caixa', payload);
+    }
+    return payload;
   }
 
   async createSale(input: CreateSaleBody, idempotencyKey: string, userId: string) {
@@ -545,7 +675,53 @@ export class PosService {
     );
   }
 
-  private formatSession(session: SessionWithSummaryData, options?: { hideExpected?: boolean }) {
+  private async loadSessionOrdersMap(sessionIds: string[]) {
+    const map = new Map<string, CashPrintOrderSummary[]>();
+    if (sessionIds.length === 0) return map;
+
+    const rows = await prisma.order.findMany({
+      where: { cashSessionId: { in: sessionIds } },
+      select: {
+        cashSessionId: true,
+        status: true,
+        subtotal: true,
+        shippingCost: true,
+        discount: true,
+        total: true,
+        paymentFeeTotal: true,
+        netTotal: true,
+        items: { select: { quantity: true } },
+        posPayments: { select: { method: true, amount: true } },
+      },
+    });
+
+    for (const row of rows) {
+      if (!row.cashSessionId) continue;
+      const list = map.get(row.cashSessionId) ?? [];
+      list.push({
+        status: row.status,
+        subtotal: Number(row.subtotal),
+        shippingCost: Number(row.shippingCost),
+        discount: Number(row.discount),
+        total: Number(row.total),
+        paymentFeeTotal: Number(row.paymentFeeTotal),
+        netTotal: Number(row.netTotal),
+        itemsCount: row.items.reduce((sum, item) => sum + item.quantity, 0),
+        posPayments: row.posPayments.map((payment) => ({
+          method: payment.method,
+          amount: Number(payment.amount),
+        })),
+      });
+      map.set(row.cashSessionId, list);
+    }
+
+    return map;
+  }
+
+  private formatSession(
+    session: SessionWithSummaryData,
+    options?: { hideExpected?: boolean; orders?: CashPrintOrderSummary[] },
+  ) {
     const totals = { supplies: 0, withdrawals: 0, cashSales: 0, refunds: 0, adjustments: 0 };
     for (const movement of session.movements) {
       const amount = toMoneyCents(movement.amount.toFixed(2));
@@ -556,6 +732,38 @@ export class PosService {
       else totals.adjustments += amount;
     }
     const hideExpected = options?.hideExpected === true;
+    const salesSummary =
+      !hideExpected && options?.orders
+        ? (() => {
+            const stats = summarizeCashSessionOrders(
+              options.orders,
+              session.movements.map((mov) => ({
+                type: mov.type,
+                amount: Number(mov.amount),
+                changeAmount: mov.changeAmount === null ? null : Number(mov.changeAmount),
+                createdAt: mov.createdAt,
+              })),
+            );
+            return {
+              ordersCount: stats.resumoVendas.quantidadeVendas,
+              cancelledCount: stats.resumoVendas.vendasCanceladas,
+              itemsCount: stats.resumoVendas.itensVendidos,
+              subtotal: stats.resumoVendas.subtotalVendas,
+              discount: stats.resumoVendas.descontos,
+              shipping: stats.resumoVendas.fretes,
+              grossTotal: stats.resumoVendas.totalBruto,
+              paymentFees: stats.resumoVendas.taxasPagamento,
+              netTotal: stats.resumoVendas.totalLiquido,
+              cashChangeTotal: stats.resumoVendas.trocoTotalDinheiro,
+              byMethod: {
+                cash: stats.vendasPorForma.dinheiro,
+                pix: stats.vendasPorForma.pix,
+                debit: stats.vendasPorForma.debito,
+                credit: stats.vendasPorForma.credito,
+              },
+            };
+          })()
+        : null;
     return {
       id: session.id,
       status: session.status,
@@ -586,6 +794,7 @@ export class PosService {
         refunds: totals.refunds / 100,
         adjustments: totals.adjustments / 100,
       },
+      ...(salesSummary ? { salesSummary } : {}),
     };
   }
 

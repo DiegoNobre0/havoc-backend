@@ -3,6 +3,7 @@ import { prisma } from '../../database/prisma.js';
 import { redis } from '../redis/redis.js';
 import { isNonSupplementItem } from '../../modules/catalog/products/product-import.utils.js';
 import { StorageService } from '../services/storage.service.js';
+import { searchWebImages } from '../services/web-search.service.js';
 
 const SERPER_API_KEY = process.env.SERPER_API_KEY;
 
@@ -74,17 +75,18 @@ export const imageScraperWorker = new Worker(
 
       const candidateUrls: string[] = [];
 
-      // 1. Tenta primeiro gratuitamente no Open Food Facts se houver código de barras (economiza créditos Serper)
+      // 1. Tenta primeiro gratuitamente no Open Food Facts e Bluesoft Cosmos CDN pelo código de barras
       const freeOffImageUrl = await fetchOpenFoodFactsImageUrl(barcode);
       if (freeOffImageUrl) {
         candidateUrls.push(freeOffImageUrl);
       }
+      const cleanBarcode = barcode?.trim().replace(/\s+/g, '');
+      if (cleanBarcode && /^\d{8,14}$/.test(cleanBarcode)) {
+        candidateUrls.push(`https://cdn-cosmos.bluesoft.com.br/products/${cleanBarcode}`);
+      }
 
-      // 2. Fallback no Google Imagens via Serper.dev preservando indicação de embalagem (REFIL/SACHÊ/POTE)
+      // 2. Fallback na busca de imagens (Serper ou Bing Images gratuito) preservando indicação de embalagem
       if (candidateUrls.length === 0) {
-        const serperKey = process.env.SERPER_API_KEY?.trim() || SERPER_API_KEY;
-        if (!serperKey) throw new UnrecoverableError('SERPER_API_KEY não configurada no .env');
-
         const searchQuery = isNonSupplementItem(productName)
           ? `${productName} produto fundo branco`
           : /\b(?:refil|sach[eê]|pote|c[aá]ps(?:ulas)?|comp(?:rimidos)?|barra|barrinha|wafer|cookie|ml)\b/i.test(
@@ -93,34 +95,9 @@ export const imageScraperWorker = new Worker(
             ? `${productName} suplemento fundo branco`
             : `${productName} suplemento pote fundo branco`;
 
-        const serperResponse = await fetch('https://google.serper.dev/images', {
-          method: 'POST',
-          headers: {
-            'X-API-KEY': serperKey,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            q: searchQuery,
-            gl: 'br',
-            hl: 'pt',
-            num: 5, // 🔥 Pede 5 opções para termos margem de erro
-          }),
-        });
-
-        if (!serperResponse.ok) {
-          if ([400, 401, 402, 403].includes(serperResponse.status)) {
-            throw new UnrecoverableError(
-              `Serper indisponível ou sem créditos (HTTP ${serperResponse.status}).`,
-            );
-          }
-          throw new Error(`Falha na API do Serper (HTTP ${serperResponse.status}).`);
-        }
-
-        const serperData = (await serperResponse.json()) as {
-          images?: Array<{ imageUrl?: string }>;
-        };
-        for (const img of serperData.images || []) {
-          if (img.imageUrl) candidateUrls.push(img.imageUrl);
+        const imageUrls = await searchWebImages(searchQuery, { limit: 5 });
+        for (const imageUrl of imageUrls) {
+          candidateUrls.push(imageUrl);
         }
       }
 
@@ -148,12 +125,16 @@ export const imageScraperWorker = new Worker(
           if (!imageResponse.ok) continue; // Erro 403, 404, etc.
 
           // Valida se o arquivo baixado é realmente uma imagem e não um HTML de bloqueio
-          const contentType = imageResponse.headers.get('content-type') || '';
-          if (!contentType.startsWith('image/')) continue;
+          const rawCt = (imageResponse.headers.get('content-type') || '').toLowerCase();
+          if (!rawCt.startsWith('image/') && rawCt !== '' && rawCt !== 'application/octet-stream') {
+            continue;
+          }
 
           const arrayBuffer = await imageResponse.arrayBuffer();
-          bufferValido = Buffer.from(arrayBuffer);
-          contentTypeValido = contentType;
+          const buf = Buffer.from(arrayBuffer);
+          if (buf.byteLength < 3_000) continue;
+          bufferValido = buf;
+          contentTypeValido = rawCt.startsWith('image/') ? rawCt : 'image/jpeg';
 
           break; // Sucesso absoluto! Quebra o loop e segue o jogo.
         } catch {

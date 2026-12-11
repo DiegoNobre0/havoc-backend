@@ -12,7 +12,7 @@ import {
   parseClippInventoryText,
 } from './product-import.parser.js';
 import { enrichImportedProducts } from './product-import.enrichment.js';
-import { ensureBrandInProductName } from './product-import.utils.js';
+import { ensureBrandInProductName, normalizeProteinCategories } from './product-import.utils.js';
 import { inferSimplesNacionalFiscal } from './product-barcode-lookup.service.js';
 import { productIdentityHash } from '../productFacts/product-facts.identity.js';
 import { enqueueProductLabelSync } from '../../../shared/worker/product-label.queue.js';
@@ -801,17 +801,21 @@ export class ProductService {
               (value): value is string => Boolean(value),
             )
           : [];
-      const effectiveCategories =
-        researchedCategories.length > 0
-          ? researchedCategories
-          : extracted.categoryGroup
-            ? [extracted.categoryGroup]
-            : [];
+      const effectiveCategories = normalizeProteinCategories({
+        name: extracted.name,
+        description: enrichment?.description ?? null,
+        categories:
+          researchedCategories.length > 0
+            ? researchedCategories
+            : extracted.categoryGroup
+              ? [extracted.categoryGroup]
+              : [],
+      });
       if (effectiveCategories.length === 0) relatorio.semClassificacao++;
       const rawItem = {
         ...extracted,
         ...(enrichment?.description ? { description: enrichment.description } : {}),
-        categories: [...new Set(effectiveCategories)],
+        categories: effectiveCategories,
       };
       const parsed = pdfImportItemSchema.safeParse(rawItem);
 

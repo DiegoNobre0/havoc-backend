@@ -1,6 +1,7 @@
 import { FastifyRequest, FastifyReply } from 'fastify';
 import { OrderStatus } from '@prisma/client';
 import { AppError } from '../../shared/errors/AppError.js';
+import type { SoldProductsQuery } from './orders.schemas.js';
 import { OrderService } from './orders.service.js';
 
 export class OrderController {
@@ -37,5 +38,9 @@ export class OrderController {
       const statusCode = error instanceof AppError ? error.statusCode : 400;
       return reply.status(statusCode).send({ error: error.message });
     }
+  }
+
+  async soldProducts(req: FastifyRequest, reply: FastifyReply) {
+    return reply.send(await this.service.getSoldProductsReport(req.query as SoldProductsQuery));
   }
 }

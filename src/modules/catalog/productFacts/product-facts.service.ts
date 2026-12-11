@@ -11,6 +11,7 @@ import { Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '../../../database/prisma.js';
 import { AppError } from '../../../shared/errors/AppError.js';
+import { searchWebOrganic } from '../../../shared/services/web-search.service.js';
 import {
   hostnameMatchesDomain,
   manufacturerDomainSchema,
@@ -238,28 +239,13 @@ const NON_OFFICIAL_HOSTS = [
 ];
 
 export async function discoverOfficialIdentity(productName: string) {
-  const serperKey = process.env.SERPER_API_KEY?.trim();
   const openaiKey = process.env.OPENAI_API_KEY?.trim();
-  if (!serperKey || !openaiKey) {
-    throw new AppError('As chaves de pesquisa oficial não estão configuradas.', 503);
+  if (!openaiKey) {
+    throw new AppError('A chave da OpenAI para pesquisa oficial não está configurada.', 503);
   }
 
-  const response = await axios.post<{ organic?: SerperResult[] }>(
-    'https://google.serper.dev/search',
-    { q: `${productName} fabricante site oficial`, num: 10 },
-    {
-      timeout: 10_000,
-      headers: { 'X-API-KEY': serperKey, 'Content-Type': 'application/json' },
-    },
-  );
-  const results = (response.data.organic ?? []).flatMap((result) => {
-    if (
-      typeof result.link !== 'string' ||
-      typeof result.title !== 'string' ||
-      typeof result.snippet !== 'string'
-    ) {
-      return [];
-    }
+  const organic = await searchWebOrganic(`${productName} fabricante site oficial`, { limit: 10 });
+  const results = organic.flatMap((result) => {
     try {
       const url = new URL(result.link);
       if (!['http:', 'https:'].includes(url.protocol)) return [];
@@ -413,16 +399,9 @@ export async function discoverOfficialIdentity(productName: string) {
 }
 
 async function discoverOfficialUrls(productName: string, domain: string) {
-  const apiKey = process.env.SERPER_API_KEY?.trim();
-  if (!apiKey)
-    throw new AppError('SERPER_API_KEY não configurada; sincronização não executada.', 503);
-  const response = await axios.post<{ organic?: SerperResult[] }>(
-    'https://google.serper.dev/search',
-    { q: `site:${domain} ${productName}`, num: 10 },
-    { timeout: 10_000, headers: { 'X-API-KEY': apiKey, 'Content-Type': 'application/json' } },
-  );
-  return (response.data.organic ?? [])
-    .flatMap(({ link }) => (typeof link === 'string' ? [link] : []))
+  const organic = await searchWebOrganic(`site:${domain} ${productName}`, { limit: 10 });
+  return organic
+    .map(({ link }) => link)
     .filter((link) => {
       try {
         validateManufacturerSourceUrl(link, domain);

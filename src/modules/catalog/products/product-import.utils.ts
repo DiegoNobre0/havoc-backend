@@ -328,3 +328,216 @@ export function extractSizeAndFlavorFromName(rawName: string): {
 
   return { sizeLabel, flavor };
 }
+
+const PROTEIN_GENERIC_CATEGORIES = new Set([
+  'whey protein',
+  'whey concentrado',
+  'whey isolado',
+  'whey hidrolisado',
+  'whey blend',
+  'whey 3w / blend',
+  'whey sem lactose',
+  'albumina',
+  'proteina do ovo',
+  'albumina / proteina do ovo',
+  'proteina',
+  'proteina de carne',
+  'proteina da carne',
+  'proteina vegana',
+]);
+
+function normalizeCategoryKey(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function canonicalizeSimpleCategory(value: string): string | null {
+  const key = normalizeCategoryKey(value);
+  if (!key) return null;
+  if (key === 'albumina' || key === 'proteina do ovo' || key === 'albumina / proteina do ovo') {
+    return 'Albumina / Proteína do Ovo';
+  }
+  if (key === 'proteina de carne' || key === 'proteina da carne') {
+    return 'Proteína da Carne';
+  }
+  if (key === 'whey blend' || key === 'whey 3w / blend' || key === 'whey 3w') {
+    return 'Whey 3W / Blend';
+  }
+  if (key === 'hipercalorico' || key === 'hipercaloricos') {
+    return 'Hipercalórico';
+  }
+  return value.trim();
+}
+
+function isProteinSnackOrBar(normalizedText: string): boolean {
+  if (
+    /\b(?:barra|barrinha|crisp bar|soft bar|wafer|sublime|pipoca|pasta(?: de)? amendoim|dr\.?\s*peanut|castanha|energel)\b/i.test(
+      normalizedText,
+    )
+  ) {
+    return true;
+  }
+  if (
+    /\bcookies?\b/i.test(normalizedText) &&
+    !/(?:whey|\bw100\b|protein\s*crush|proteina\s*do\s*ovo|mass|creamass|creatin)/i.test(
+      normalizedText,
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function normalizeProteinCategories(params: {
+  name: string;
+  description?: string | null | undefined;
+  ingredients?: string | null | undefined;
+  allergenStatement?: string | null | undefined;
+  categories?: readonly string[] | null | undefined;
+}): string[] {
+  const rawCategories = (params.categories ?? [])
+    .map(canonicalizeSimpleCategory)
+    .filter((value): value is string => Boolean(value));
+
+  const dedupRaw = [...new Set(rawCategories)];
+  const normName = normalizeCategoryKey(params.name);
+  const normIngredients = normalizeCategoryKey(params.ingredients ?? '');
+  const normAllergens = normalizeCategoryKey(params.allergenStatement ?? '');
+  const normCombined = `${normName} ${normalizeCategoryKey(params.description ?? '')} ${normIngredients}`;
+
+  if (isNonSupplementItem(params.name) || isProteinSnackOrBar(normName)) {
+    return dedupRaw.filter(
+      (category) => !PROTEIN_GENERIC_CATEGORIES.has(normalizeCategoryKey(category)),
+    );
+  }
+
+  if (
+    /\b(?:hipercalorico|mass titanium|mass gainer|creamass|hardmass|masstodon|captain gainer)\b/i.test(
+      normName,
+    )
+  ) {
+    const others = dedupRaw.filter((category) => {
+      const key = normalizeCategoryKey(category);
+      return (
+        !PROTEIN_GENERIC_CATEGORIES.has(key) && key !== 'suplementos' && key !== 'hipercalorico'
+      );
+    });
+    return ['Hipercalórico', ...others];
+  }
+
+  if (/\brecovery\s*4\s*:?\s*1\b/i.test(normName)) {
+    const others = dedupRaw.filter(
+      (category) => !PROTEIN_GENERIC_CATEGORIES.has(normalizeCategoryKey(category)),
+    );
+    return others.length > 0 ? others : ['Recuperação'];
+  }
+
+  if (/\b(?:albumina|euvo|proteina do ovo)\b/i.test(normName)) {
+    const others = dedupRaw.filter(
+      (category) => !PROTEIN_GENERIC_CATEGORIES.has(normalizeCategoryKey(category)),
+    );
+    return ['Albumina / Proteína do Ovo', ...others];
+  }
+
+  if (
+    /\b(?:beef protein|carnibol)\b/i.test(normName) ||
+    /proteina\s+(?:isolada\s+|hidrolisada\s+)?(?:de|da)\s+carne|proteina\s+de\s+origem\s+bovina/.test(
+      normCombined,
+    )
+  ) {
+    const others = dedupRaw.filter(
+      (category) => !PROTEIN_GENERIC_CATEGORIES.has(normalizeCategoryKey(category)),
+    );
+    return ['Proteína da Carne', ...others];
+  }
+
+  if (
+    /\b(?:(?:protein|isofort|whey)\s*plant|vegan\s*tasty|proteina\s*vegana|plant\s*protein)\b/i.test(
+      normName,
+    ) ||
+    (/proteina isolada de ervilha|proteina de arroz|proteina de girassol/.test(normIngredients) &&
+      !/\bwhey\b/i.test(normName))
+  ) {
+    const others = dedupRaw.filter((category) => {
+      const key = normalizeCategoryKey(category);
+      return !PROTEIN_GENERIC_CATEGORIES.has(key) && key !== 'suplementos';
+    });
+    return ['Proteína Vegana', ...others];
+  }
+
+  const isConcentratedCoreLine =
+    /\b(?:100\s*%?\s*whey(?!\s*hd)|100\s*whey|whey\s*100\s*%?\s*(?:pure|power)|iwhey\s*100|w100|gold\s*whey|nuclear\s*whey|protein\s*crush|blus?ter\s*whey|noble\s*(?:purity\s*)?whey|whey\s*noble|whey\s*vinix|whey\s*(?:protein\s*)?concentrad[oa])\b/i.test(
+      normName,
+    ) || /\bpote\s+chocolate\s+tradicional\s+450g\s+mu\b/i.test(normName);
+
+  const isWhey =
+    /\bwhey\b|\bwpc\b|\bisofort\b|\bprotein\s*crush\b|\bpote\s+chocolate\s+tradicional\s+450g\s+mu\b/i.test(
+      normName,
+    ) || dedupRaw.some((category) => normalizeCategoryKey(category).startsWith('whey'));
+
+  if (!isWhey) {
+    return dedupRaw.filter((category) => normalizeCategoryKey(category) !== 'proteina');
+  }
+
+  const isIsolateDefinition = /\bisolate\s*definition\b/i.test(normName);
+  const is3WBlend =
+    isIsolateDefinition ||
+    /\b(?:3\s*w|3\s*whey|3whey|tasty\s*whey|fresh\s*whey|whey\s*100\s*%?\s*hd|100\s*%?\s*hd|whey\s*best|best\s*whey|whey\s*blend)\b/i.test(
+      normName,
+    ) ||
+    (!isConcentratedCoreLine &&
+      /proteina[^\n,.]*concentrada/.test(normIngredients) &&
+      (/proteina[^\n,.]*isolada/.test(normIngredients) ||
+        /proteina[^\n,.]*hidrolisada/.test(normIngredients)));
+
+  const isHydro =
+    /\b(?:iso\s*hydro|hydro\s*whey|whey\s*hidrolisad[oa]|isolate\s*prime\s*whey)\b/i.test(normName);
+
+  const isIso =
+    isIsolateDefinition ||
+    (!is3WBlend &&
+      !isConcentratedCoreLine &&
+      /\b(?:iso\s*whey|isofort|iso\s*hydro|isolate\s*prime|whey\s*(?:protein\s*)?isolad[oa]|whey\s*zero)\b/i.test(
+        normName,
+      ));
+
+  const isConc = !is3WBlend && !isHydro && !isIso && isConcentratedCoreLine;
+
+  const isSemLactose =
+    /\b(?:zero\s*lactose|sem\s*lactose|lacfree|0%\s*lactose|isolate\s*prime\s*whey)\b/i.test(
+      normName,
+    ) || /nao contem lactose|zero lactose|sem lactose|livre de lactose/.test(normAllergens);
+
+  const subtypes: string[] = [];
+  if (isConc) subtypes.push('Whey Concentrado');
+  if (isHydro) subtypes.push('Whey Hidrolisado');
+  if (isIso) subtypes.push('Whey Isolado');
+  if (is3WBlend) subtypes.push('Whey 3W / Blend');
+  if (isSemLactose) subtypes.push('Whey Sem Lactose');
+
+  if (subtypes.length === 0) {
+    for (const existing of dedupRaw) {
+      const key = normalizeCategoryKey(existing);
+      if (
+        key === 'whey concentrado' ||
+        key === 'whey isolado' ||
+        key === 'whey hidrolisado' ||
+        key === 'whey 3w / blend' ||
+        key === 'whey sem lactose'
+      ) {
+        subtypes.push(existing);
+      }
+    }
+  }
+
+  const nonWheyOthers = dedupRaw.filter((category) => {
+    const key = normalizeCategoryKey(category);
+    return !PROTEIN_GENERIC_CATEGORIES.has(key) && key !== 'suplementos';
+  });
+
+  return [...new Set([...subtypes, 'Whey Protein', ...nonWheyOthers])];
+}

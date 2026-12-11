@@ -6,7 +6,12 @@ import {
   extractNutritionFocusedExcerpt,
   inferSimplesNacionalFiscal,
   normalizeOpenFoodFactsProduct,
+  sanitizeNutritionFactsPayload,
 } from '../src/modules/catalog/products/product-barcode-lookup.service.js';
+import {
+  parseBingHtmlResults,
+  parseDuckDuckGoHtmlResults,
+} from '../src/shared/services/web-search.service.js';
 import { calculateStorefrontShippingCost } from '../src/modules/storefront/storefront-checkout.service.js';
 import { redis } from '../src/shared/redis/redis.js';
 
@@ -127,4 +132,79 @@ test('extractNutritionFocusedExcerpt limita o texto enviado à IA a no máximo 2
   assert.ok(excerpt.length <= 2_500);
   assert.match(excerpt, /Tabela Nutricional/);
   assert.match(excerpt, /Modo de uso/);
+});
+
+test('sanitizeNutritionFactsPayload rejeita tabela de 100g em porção de 30g, remove ≈, infere unidades e corrige rendimento', () => {
+  const rejected = sanitizeNutritionFactsPayload({
+    servingSize: 'Porção de 30 g',
+    servingsPerContainer: '12',
+    sizeLabel: '900g',
+    name: 'Whey Protein 900g',
+    nutritionFacts: [
+      { nutrient: 'Valor energético', amount: '390 kcal', dailyValuePercent: 20 },
+      { nutrient: 'Proteínas', amount: '78 g', dailyValuePercent: 104 },
+      { nutrient: 'Carboidratos', amount: '12 g', dailyValuePercent: 4 },
+    ],
+  });
+  assert.equal(rejected.nutritionFacts, null);
+  assert.equal(rejected.servingSize, '30 g');
+  assert.equal(rejected.servingsPerContainer, '30');
+
+  const cleaned = sanitizeNutritionFactsPayload({
+    servingSize: '40g',
+    servingsPerContainer: null,
+    sizeLabel: '900g',
+    nutritionFacts: [
+      { nutrient: 'Valor energético', amount: '≈ 155', dailyValuePercent: null },
+      { nutrient: 'Proteínas', amount: '≈ 20g', dailyValuePercent: null },
+      { nutrient: 'Creatina', amount: '3.000', dailyValuePercent: null },
+    ],
+  });
+  assert.equal(cleaned.servingsPerContainer, '23');
+  assert.deepEqual(cleaned.nutritionFacts, [
+    { nutrient: 'Valor energético', amount: '155 kcal', dailyValuePercent: null },
+    { nutrient: 'Proteínas', amount: '20g', dailyValuePercent: null },
+    { nutrient: 'Creatina', amount: '3.000 g', dailyValuePercent: null },
+  ]);
+});
+
+test('normalizeOpenFoodFactsProduct escala valores _100g para serving_size quando _serving não existe', () => {
+  const result = normalizeOpenFoodFactsProduct('7891234567895', {
+    product_name: 'Whey Teste',
+    brands: 'Havoc',
+    serving_size: '30g',
+    nutriments: {
+      'energy-kcal_100g': 400,
+      proteins_100g: 80,
+      carbohydrates_100g: 10,
+      fat_100g: 5,
+    },
+  });
+  assert.equal(result.labelFacts.servingSize, '30g');
+  const proteins = result.labelFacts.nutritionFacts?.find((r) => r.nutrient === 'Proteínas');
+  assert.equal(proteins?.amount, '24 g');
+  const kcal = result.labelFacts.nutritionFacts?.find((r) => r.nutrient === 'Valor energético');
+  assert.equal(kcal?.amount, '120 kcal');
+});
+
+test('parseDuckDuckGoHtmlResults e parseBingHtmlResults extraem links e títulos sem Serper', () => {
+  const ddgHtml = `
+    <div class="result results_links">
+      <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fintegralmedica.com.br%2Fprotein-crisp">Protein Crisp Ovomaltine</a>
+      <a class="result__snippet">Barra proteica 45g Integralmédica</a>
+    </div>
+  `;
+  const ddg = parseDuckDuckGoHtmlResults(ddgHtml, 5);
+  assert.equal(ddg.length, 1);
+  assert.equal(ddg[0]?.link, 'https://integralmedica.com.br/protein-crisp');
+
+  const bingHtml = `
+    <li class="b_algo">
+      <h2><a href="https://www.darkness.com.br/carnibol">Carnibol 900g Darkness</a></h2>
+      <div class="b_caption"><p>Proteína isolada da carne sem lactose.</p></div>
+    </li>
+  `;
+  const bing = parseBingHtmlResults(bingHtml, 5);
+  assert.equal(bing.length, 1);
+  assert.equal(bing[0]?.link, 'https://www.darkness.com.br/carnibol');
 });

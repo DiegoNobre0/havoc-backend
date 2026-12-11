@@ -4,7 +4,12 @@ import { zodResponseFormat } from 'openai/helpers/zod';
 import { z } from 'zod';
 import { redis } from '../../../shared/redis/redis.js';
 import { logger } from '../../../shared/logger.js';
-import { isNonSupplementItem, productImportFamilyKey } from './product-import.utils.js';
+import {
+  isNonSupplementItem,
+  normalizeProteinCategories,
+  productImportFamilyKey,
+} from './product-import.utils.js';
+import { searchWebOrganic } from '../../../shared/services/web-search.service.js';
 
 type ImportProduct = { sku: string; name: string };
 type SearchResult = { title?: unknown; link?: unknown; snippet?: unknown };
@@ -27,52 +32,17 @@ const enrichmentSchema = z.object({
 export type ProductImportEnrichment = z.infer<typeof enrichmentSchema>['products'][number];
 
 async function searchProduct(name: string) {
-  const apiKey = process.env.SERPER_API_KEY?.trim();
-  if (!apiKey) return [];
-  let lastError: unknown;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  const query = isNonSupplementItem(name) ? `${name} fitness` : `${name} suplemento fabricante`;
+  const organic = await searchWebOrganic(query, { limit: 4 });
+  return organic.flatMap((result) => {
     try {
-      const response = await fetch('https://google.serper.dev/search', {
-        method: 'POST',
-        headers: { 'X-API-KEY': apiKey, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          q: isNonSupplementItem(name) ? `${name} fitness` : `${name} suplemento fabricante`,
-          gl: 'br',
-          hl: 'pt-br',
-          num: 4,
-        }),
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (!response.ok) {
-        const err = new Error(`Pesquisa retornou HTTP ${response.status}.`);
-        if ([400, 401, 402, 403].includes(response.status)) {
-          lastError = err;
-          break;
-        }
-        throw err;
-      }
-      const data = (await response.json()) as { organic?: SearchResult[] };
-      return (data.organic ?? []).flatMap((result) => {
-        if (
-          typeof result.title !== 'string' ||
-          typeof result.link !== 'string' ||
-          typeof result.snippet !== 'string'
-        )
-          return [];
-        try {
-          const hostname = new URL(result.link).hostname.toLowerCase();
-          if (/amazon|facebook|instagram|mercadolivre|shopee|tiktok|youtube/.test(hostname))
-            return [];
-          return [{ title: result.title, url: result.link, snippet: result.snippet }];
-        } catch {
-          return [];
-        }
-      });
-    } catch (error) {
-      lastError = error;
+      const hostname = new URL(result.link).hostname.toLowerCase();
+      if (/amazon|facebook|instagram|mercadolivre|shopee|tiktok|youtube/.test(hostname)) return [];
+      return [{ title: result.title, url: result.link, snippet: result.snippet }];
+    } catch {
+      return [];
     }
-  }
-  throw lastError;
+  });
 }
 
 async function mapConcurrent<T, R>(
@@ -94,7 +64,7 @@ async function mapConcurrent<T, R>(
 }
 
 function cacheKey(familyKey: string) {
-  return `catalog:pdf-import:enrichment:v3:${crypto.createHash('sha256').update(familyKey).digest('hex')}`;
+  return `catalog:pdf-import:enrichment:v4:${crypto.createHash('sha256').update(familyKey).digest('hex')}`;
 }
 
 export async function enrichImportedProducts(
@@ -156,7 +126,7 @@ export async function enrichImportedProducts(
             {
               role: 'system',
               content:
-                'Classifique produtos de uma loja brasileira usando exclusivamente os resultados de pesquisa fornecidos. Extraia também `brand` com a marca oficial do produto (ex.: Max Titanium, Integralmédica, Black Skull, Naturovos, Vitafor, Dux Nutrition, Nutrata, Adaptogen, Under Labz, FTW, Probiótica) quando confirmada nos resultados; se não houver certeza, use null em `brand`. Ignore sabor, marca, peso e embalagem como categorias. primaryCategory é o tipo amplo (ex.: Whey Protein, Creatina, Snacks e Barrinhas, Acessórios); subtypeCategory é o subtipo confirmado (ex.: Whey Concentrado, Whey Isolado, Proteína da Carne). Identifique também packaging como POTE, REFIL (pacote/pouch/stand-up) ou SACHE (sachê/dose única) quando houver evidência; caso contrário use null. Reutilize exatamente o nome de uma categoria existente quando ela representar o conceito. Crie um nome canônico curto em português somente quando o tipo ou subtipo necessário não existir. Um produto em pó de 900g não é snack por conter Protein, Crush ou Cookies; barra, wafer, cookie e pipoca são snacks somente quando esse for o formato real. Não afirme Sem Lactose sem evidência explícita. A descrição deve ser factual e sustentada pelos trechos. sourceUrl deve apontar para a fonte usada. Se as fontes não identificarem o produto, use campos nulos e confidence=low.',
+                'Classifique produtos de uma loja brasileira usando exclusivamente os resultados de pesquisa fornecidos. Extraia também `brand` com a marca oficial do produto (ex.: Max Titanium, Integralmédica, Black Skull, Naturovos, Vitafor, Dux Nutrition, Nutrata, Adaptogen, Under Labz, FTW, Probiótica) quando confirmada nos resultados; se não houver certeza, use null em `brand`. Ignore sabor, marca, peso e embalagem como categorias. primaryCategory é o tipo amplo (ex.: Whey Protein, Albumina / Proteína do Ovo, Proteína da Carne, Proteína Vegana, Hipercalórico, Creatina, Snacks e Barrinhas, Acessórios); subtypeCategory é o subtipo confirmado (para Whey Protein use obrigatoriamente Whey Concentrado, Whey Isolado, Whey Hidrolisado, Whey 3W / Blend ou Whey Sem Lactose). NUNCA classifique Albumina / Proteína do Ovo, Beef Protein / Proteína da Carne, Proteína Vegana ou Hipercalórico como Whey Protein. Identifique também packaging como POTE, REFIL (pacote/pouch/stand-up) ou SACHE (sachê/dose única) quando houver evidência; caso contrário use null. Reutilize exatamente o nome de uma categoria existente quando ela representar o conceito. Crie um nome canônico curto em português somente quando o tipo ou subtipo necessário não existir. Um produto em pó de 900g não é snack por conter Protein, Crush ou Cookies; barra, wafer, cookie e pipoca são snacks somente quando esse for o formato real. Não afirme Sem Lactose sem evidência explícita. A descrição deve ser factual e sustentada pelos trechos. sourceUrl deve apontar para a fonte usada. Se as fontes não identificarem o produto, use campos nulos e confidence=low.',
             },
             {
               role: 'user',
@@ -168,9 +138,29 @@ export async function enrichImportedProducts(
         for (const enrichment of completion.choices[0]?.message.parsed?.products ?? []) {
           const matchedBatchItem = batch.find((item) => item.familyKey === enrichment.familyKey);
           if (!matchedBatchItem) continue;
-          const sanitizedEnrichment = isNonSupplementItem(matchedBatchItem.representative)
-            ? { ...enrichment, packaging: null }
-            : enrichment;
+          const rawCategories = [enrichment.primaryCategory, enrichment.subtypeCategory].filter(
+            (value): value is string => Boolean(value),
+          );
+          const normalizedCats = normalizeProteinCategories({
+            name: matchedBatchItem.representative,
+            description: enrichment.description,
+            categories: rawCategories,
+          });
+          const primaryCategory =
+            normalizedCats.find((c) => c === 'Whey Protein') ??
+            normalizedCats[0] ??
+            enrichment.primaryCategory;
+          const subtypeCategory =
+            normalizedCats.find((c) => c !== primaryCategory) ??
+            (enrichment.subtypeCategory && enrichment.subtypeCategory !== primaryCategory
+              ? enrichment.subtypeCategory
+              : null);
+          const sanitizedEnrichment = {
+            ...enrichment,
+            primaryCategory,
+            subtypeCategory,
+            ...(isNonSupplementItem(matchedBatchItem.representative) ? { packaging: null } : {}),
+          };
           byFamily.set(sanitizedEnrichment.familyKey, sanitizedEnrichment);
           if (sanitizedEnrichment.confidence !== 'low') {
             await redis

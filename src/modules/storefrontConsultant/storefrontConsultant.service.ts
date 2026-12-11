@@ -5,10 +5,12 @@ import { AppError } from '../../shared/errors/AppError.js';
 import { ProductFactsService } from '../catalog/productFacts/product-facts.service.js';
 import { generateConsultantAnswer } from './storefrontConsultant.ai.js';
 import {
+  detectDietaryConstraints,
   findBestSellerCandidates,
   findConsultantCandidates,
   isBestSellerRequest,
   listConsultantCategories,
+  passesDietaryConstraints,
   type ConsultantCandidate,
 } from './storefrontConsultant.catalog.js';
 import {
@@ -187,6 +189,11 @@ export class StorefrontConsultantService {
       const recentRecommendationKeys = mapRecommendations(
         recentAssistant?.recommendations ?? null,
       ).map((candidate) => `${candidate.type}:${candidate.id}`);
+      const dietary = detectDietaryConstraints(
+        [...previousUserMessages.slice(-2), userMessage.content].join(' '),
+      );
+      const hasDietaryConstraint =
+        dietary.avoidsLactose || dietary.avoidsMilkProtein || dietary.prefersVegan;
       const [searchCandidates, bestSellers] = await Promise.all([
         findConsultantCandidates(
           userMessage.content,
@@ -199,12 +206,16 @@ export class StorefrontConsultantService {
                 itemTypes: intent.catalogItemTypes,
               }
             : undefined,
+          dietary,
         ),
         bestSellerRequested ? findBestSellerCandidates(6) : Promise.resolve([]),
       ]);
-      const seenCandidateKeys = new Set(bestSellers.map((c) => `${c.type}:${c.id}`));
+      const filteredBestSellers = hasDietaryConstraint
+        ? bestSellers.filter((c) => passesDietaryConstraints(c, dietary))
+        : bestSellers;
+      const seenCandidateKeys = new Set(filteredBestSellers.map((c) => `${c.type}:${c.id}`));
       const candidates = [
-        ...bestSellers,
+        ...filteredBestSellers,
         ...searchCandidates.filter((c) => !seenCandidateKeys.has(`${c.type}:${c.id}`)),
       ];
       let resolvedFactIntents = factIntents;
@@ -323,6 +334,12 @@ export class StorefrontConsultantService {
               'Não encontrei no catálogo uma opção relacionada ao seu objetivo cuja ausência de cafeína ou outros estimulantes eu consiga confirmar. Prefiro não indicar um produto sem essa confirmação.',
             recommendations: [],
           };
+        } else if (hasDietaryConstraint && recommendationCandidates.length === 0) {
+          answer = {
+            content:
+              'Não encontrei no catálogo atual um produto disponível que atenda com segurança a essa restrição alimentar. Se quiser, posso te mostrar outras categorias como creatina ou pré-treinos.',
+            recommendations: [],
+          };
         } else {
           if (recommendationCandidates.length === 0 && !bestSellerRequested) {
             recommendationCandidates = await findBestSellerCandidates(4);
@@ -332,6 +349,7 @@ export class StorefrontConsultantService {
             recommendationCandidates,
             history,
             researchedProfiles,
+            dietary,
           );
           const selected = new Set(generated.recommendationKeys);
           answer = {

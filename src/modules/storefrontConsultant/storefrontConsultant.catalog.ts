@@ -43,6 +43,95 @@ export type ConsultantCandidate =
   | (CandidateBase & { type: 'product'; labelFacts: OfficialLabelFacts | null })
   | (CandidateBase & { type: 'kit' });
 
+export type DietaryConstraint = {
+  avoidsLactose: boolean;
+  avoidsMilkProtein: boolean;
+  prefersVegan: boolean;
+};
+
+function normalizeDietaryText(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+}
+
+export function detectDietaryConstraints(text: string): DietaryConstraint {
+  const norm = normalizeDietaryText(text);
+  return {
+    avoidsLactose:
+      /\b(?:intoleran(?:te|cia)|problema\s+(?:com|de)\s+lactose|sem\s+lactose|zero\s+lactose|0%?\s*lactose|nao\s+(?:posso|tomo|consumo)\s+lactose)\b/.test(
+        norm,
+      ),
+    avoidsMilkProtein:
+      /\b(?:aplv|alergi[ao]\s+(?:a|ao|de)?\s*(?:proteina\s+do\s+)?leite|alergic[oa]\s+(?:a|ao)\s+leite|sem\s+(?:leite|derivados\s+de\s+leite)|nao\s+(?:posso|consumo)\s+leite)\b/.test(
+        norm,
+      ),
+    prefersVegan: /\b(?:vegan[oa]s?|plant[\s-]*based|proteina\s+vegetal|origem\s+vegetal)\b/.test(
+      norm,
+    ),
+  };
+}
+
+export function evaluateCandidateDietaryFlags(candidate: ConsultantCandidate) {
+  const categoriesNorm = normalizeDietaryText(candidate.categories.join(' '));
+  const nameNorm = normalizeDietaryText(candidate.name);
+  const descNorm = normalizeDietaryText(candidate.description);
+  const labelTextNorm =
+    candidate.type === 'product' && candidate.labelFacts
+      ? normalizeDietaryText(
+          `${candidate.labelFacts.ingredients ?? ''} ${candidate.labelFacts.allergenStatement ?? ''}`,
+        )
+      : '';
+  const combinedText = `${categoriesNorm} ${nameNorm} ${descNorm} ${labelTextNorm}`;
+
+  const isBeefOrEggOrVeganCategory =
+    /\b(?:proteina\s+da\s+carne|albumina|proteina\s+do\s+ovo|proteina\s+vegana)\b/.test(
+      categoriesNorm,
+    );
+  const containsWheyOrMilk =
+    /\b(?:whey|soro\s+do\s+leite|casein|contem\s+leite|derivados\s+de\s+leite)\b/.test(
+      `${nameNorm} ${labelTextNorm}`,
+    ) ||
+    (!isBeefOrEggOrVeganCategory && /\bwhey\b/.test(categoriesNorm));
+
+  const isVeganConfirmed =
+    /\bproteina\s+vegana\b/.test(categoriesNorm) ||
+    (/\b(?:vegan[oa]?|plant[\s-]*based|proteina\s+vegetal|ervilha|arroz)\b/.test(
+      `${nameNorm} ${descNorm}`,
+    ) &&
+      !containsWheyOrMilk &&
+      !/\b(?:carne|bovin|ovo|albumina)\b/.test(combinedText));
+
+  const isMilkProteinFree = (isBeefOrEggOrVeganCategory || isVeganConfirmed) && !containsWheyOrMilk;
+
+  const explicitlyLactoseFree =
+    /\bwhey\s+sem\s+lactose\b/.test(categoriesNorm) ||
+    (/\b(?:sem\s+lactose|zero\s+lactose|0%?\s*lactose|livre\s+de\s+lactose|isento\s+de\s+lactose)\b/.test(
+      `${nameNorm} ${descNorm} ${labelTextNorm}`,
+    ) &&
+      !/\bcontem\s+lactose\b/.test(labelTextNorm));
+
+  const isLactoseFreeConfirmed = isMilkProteinFree || explicitlyLactoseFree;
+
+  return {
+    isMilkProteinFree,
+    isLactoseFreeConfirmed,
+    isVeganConfirmed,
+  };
+}
+
+export function passesDietaryConstraints(
+  candidate: ConsultantCandidate,
+  dietary: DietaryConstraint,
+): boolean {
+  const flags = evaluateCandidateDietaryFlags(candidate);
+  if (dietary.prefersVegan && !flags.isVeganConfirmed) return false;
+  if (dietary.avoidsMilkProtein && !flags.isMilkProteinFree) return false;
+  if (dietary.avoidsLactose && !flags.isLactoseFreeConfirmed) return false;
+  return true;
+}
+
 export function isBestSellerRequest(content: string): boolean {
   const normalized = content
     .normalize('NFD')
@@ -146,8 +235,12 @@ export async function findConsultantCandidates(
     catalogTerms: readonly string[];
     itemTypes: readonly ('product' | 'kit')[];
   },
+  dietary?: DietaryConstraint,
 ): Promise<ConsultantCandidate[]> {
   if (!content.trim()) return [];
+  const activeDietary = dietary ?? detectDietaryConstraints(content);
+  const hasDietaryConstraint =
+    activeDietary.avoidsLactose || activeDietary.avoidsMilkProtein || activeDietary.prefersVegan;
 
   const [products, kits] = await Promise.all([
     prisma.product.findMany({
@@ -184,7 +277,7 @@ export async function findConsultantCandidates(
         categories: { select: { name: true, slug: true } },
       },
       orderBy: { id: 'asc' },
-      take: 250,
+      take: 600,
     }),
     prisma.kit.findMany({
       where: {
@@ -396,7 +489,67 @@ export async function findConsultantCandidates(
     content,
     searchable.map(({ search }) => search),
     context.item,
-  ).map(({ document }) => byKey.get(`${document.type}:${document.id}`)!.candidate);
+  )
+    .map(({ document }) => byKey.get(`${document.type}:${document.id}`)!.candidate)
+    .filter(
+      (candidate) => !hasDietaryConstraint || passesDietaryConstraints(candidate, activeDietary),
+    );
+
+  if (hasDietaryConstraint) {
+    const normContent = normalizeDietaryText(content);
+    const wantsProteinOrWhey =
+      /\b(?:proteina|whey|suplemento|opcoes|opcao|albumina|carne|carnibol|vegan|hipercalorico|massa)\b/.test(
+        normContent,
+      ) ||
+      Boolean(semantic && (semantic.categorySlugs.length > 0 || semantic.catalogTerms.length > 0));
+
+    if (wantsProteinOrWhey) {
+      const wantsBeef = /\b(?:carne|bovin|carnibol|beef)\b/.test(normContent);
+      const wantsEgg = /\b(?:ovo|albumina|clara)\b/.test(normContent);
+      const wantsWhey = /\bwhey\b/.test(normContent);
+      const wantsMass = /\b(?:hipercalorico|massa)\b/.test(normContent);
+
+      const safeProteinCandidates = searchable
+        .map(({ candidate }) => candidate)
+        .filter((candidate) => candidate.type === 'product' && candidate.available)
+        .filter((candidate) => passesDietaryConstraints(candidate, activeDietary))
+        .filter((candidate) => {
+          const cats = normalizeDietaryText(candidate.categories.join(' '));
+          return (
+            /\b(?:whey\s+sem\s+lactose|proteina\s+da\s+carne|albumina|proteina\s+vegana)\b/.test(
+              cats,
+            ) ||
+            (wantsMass && /\bhipercalorico\b/.test(cats)) ||
+            /\b(?:sem\s+lactose|zero\s+lactose)\b/.test(normalizeDietaryText(candidate.name))
+          );
+        });
+
+      const scoreCandidate = (candidate: ConsultantCandidate) => {
+        const cats = normalizeDietaryText(candidate.categories.join(' '));
+        const name = normalizeDietaryText(candidate.name);
+        let score = 0;
+        if (wantsBeef && /\bproteina\s+da\s+carne\b/.test(cats)) score += 50;
+        if (wantsEgg && /\balbumina\b/.test(cats)) score += 50;
+        if (wantsWhey && /\bwhey\s+sem\s+lactose\b/.test(cats)) score += 40;
+        if (wantsMass && /\bhipercalorico\b/.test(cats)) score += 45;
+        if (activeDietary.prefersVegan && /\bproteina\s+vegana\b/.test(cats)) score += 50;
+        // Diversidade / relevância para intolerantes buscando proteína/whey
+        if (/\bwhey\s+sem\s+lactose\b/.test(cats)) score += 12;
+        if (/\bproteina\s+da\s+carne\b/.test(cats)) score += 10;
+        if (/\balbumina\b/.test(cats)) score += 8;
+        if (/\bproteina\s+vegana\b/.test(cats)) score += 6;
+        if (matched.some((m) => m.id === candidate.id)) score += 5;
+        if (/carnibol/.test(name)) score += 2;
+        return score;
+      };
+
+      const prioritized = [...safeProteinCandidates]
+        .sort((a, b) => scoreCandidate(b) - scoreCandidate(a))
+        .slice(0, 12);
+
+      if (prioritized.length > 0) return prioritized;
+    }
+  }
 
   if (semantic && (semantic.categorySlugs.length > 0 || semantic.catalogTerms.length > 0)) {
     const selectedCategories = new Set(semantic.categorySlugs.map((value) => value.toLowerCase()));
@@ -412,6 +565,10 @@ export async function findConsultantCandidates(
           search.categories.some((category) => selectedCategories.has(category.toLowerCase())),
       )
       .filter((entry) => selectedCategories.size > 0 || relevance(entry) > 0)
+      .filter(
+        ({ candidate }) =>
+          !hasDietaryConstraint || passesDietaryConstraints(candidate, activeDietary),
+      )
       .sort((left, right) => {
         const relevanceDifference = relevance(right) - relevance(left);
         if (relevanceDifference !== 0) return relevanceDifference;

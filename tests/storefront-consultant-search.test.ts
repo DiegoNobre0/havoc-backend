@@ -10,6 +10,11 @@ import {
   tokenizeSearchText,
   type CatalogSearchDocument,
 } from '../src/modules/storefrontConsultant/storefrontConsultant.search.js';
+import {
+  detectDietaryConstraints,
+  passesDietaryConstraints,
+  type ConsultantCandidate,
+} from '../src/modules/storefrontConsultant/storefrontConsultant.catalog.js';
 
 const documents: CatalogSearchDocument[] = [
   {
@@ -184,4 +189,50 @@ test('uses deterministic relevance ordering with availability as the tie-breaker
     results.map(({ document }) => document.id),
     ['whey-id', 'whey-unavailable-id'],
   );
+});
+
+test('filtra candidatos deterministicamente por intolerância à lactose, APLV e dieta vegana', () => {
+  const makeCandidate = (
+    id: string,
+    name: string,
+    categories: string[],
+  ): ConsultantCandidate => ({
+    type: 'product',
+    id,
+    slug: id,
+    name,
+    description: '',
+    imageUrl: null,
+    price: 150,
+    available: true,
+    categories,
+    labelFacts: null,
+  });
+
+  const wheyConcentrado = makeCandidate('wc', '100% Pure Whey 900g', ['Whey Concentrado', 'Whey Protein']);
+  const wheyZeroLac = makeCandidate('wzl', 'Isolate Zero Lactose 900g', ['Whey Sem Lactose', 'Whey Protein']);
+  const carnibol = makeCandidate('cb', 'CARNIBOL 900g Chocolate Darkness', ['Proteína da Carne']);
+  const albumina = makeCandidate('alb', 'Albumina 1kg Naturovos', ['Albumina / Proteína do Ovo']);
+  const vegana = makeCandidate('veg', 'Vegan Tasty 900g Nutrify', ['Proteína Vegana']);
+
+  const lactoseDiet = detectDietaryConstraints('tenho problema de lactose, quero proteina ou whey');
+  assert.equal(lactoseDiet.avoidsLactose, true);
+  assert.equal(passesDietaryConstraints(wheyConcentrado, lactoseDiet), false);
+  assert.equal(passesDietaryConstraints(wheyZeroLac, lactoseDiet), true);
+  assert.equal(passesDietaryConstraints(carnibol, lactoseDiet), true);
+  assert.equal(passesDietaryConstraints(albumina, lactoseDiet), true);
+  assert.equal(passesDietaryConstraints(vegana, lactoseDiet), true);
+
+  const aplvDiet = detectDietaryConstraints('tenho alergia a proteina do leite');
+  assert.equal(aplvDiet.avoidsMilkProtein, true);
+  assert.equal(passesDietaryConstraints(wheyZeroLac, aplvDiet), false);
+  assert.equal(passesDietaryConstraints(carnibol, aplvDiet), true);
+  assert.equal(passesDietaryConstraints(albumina, aplvDiet), true);
+  assert.equal(passesDietaryConstraints(vegana, aplvDiet), true);
+
+  const veganDiet = detectDietaryConstraints('sou vegano quero uma proteina');
+  assert.equal(veganDiet.prefersVegan, true);
+  assert.equal(passesDietaryConstraints(carnibol, veganDiet), false);
+  assert.equal(passesDietaryConstraints(wheyZeroLac, veganDiet), false);
+  assert.equal(passesDietaryConstraints(vegana, veganDiet), true);
 });

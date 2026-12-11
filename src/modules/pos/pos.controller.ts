@@ -4,6 +4,7 @@ import type {
   CloseSessionBody,
   CreateSaleBody,
   OpenSessionBody,
+  PrintSessionBody,
 } from './pos.schemas.js';
 import { PosService } from './pos.service.js';
 import { AppError } from '../../shared/errors/AppError.js';
@@ -56,6 +57,12 @@ export class PosController {
         request.user.role,
       ),
     );
+  }
+
+  async printSession(request: FastifyRequest, reply: FastifyReply) {
+    const { id } = request.params as { id: string };
+    const { kind } = request.body as PrintSessionBody;
+    return reply.send(await this.service.printSession(id, kind, request.user.role));
   }
 
   async sale(request: FastifyRequest, reply: FastifyReply) {

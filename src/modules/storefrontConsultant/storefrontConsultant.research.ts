@@ -8,6 +8,7 @@ import { logger } from '../../shared/logger.js';
 import type { ConsultantCandidate } from './storefrontConsultant.catalog.js';
 import { formatOfficialFactsResponse, type FactIntent } from './storefrontConsultant.facts.js';
 import { normalizeSearchText } from './storefrontConsultant.search.js';
+import { searchWebOrganic } from '../../shared/services/web-search.service.js';
 
 const TRUSTED_DOMAINS = [
   'anvisa.gov.br',
@@ -175,16 +176,11 @@ export function conciseCommonUsageAnswer(content: string) {
 }
 
 async function searchTrustedSources(query: string): Promise<ResearchSource[]> {
-  const apiKey = process.env.SERPER_API_KEY?.trim();
-  if (!apiKey) return [];
   const siteQuery = TRUSTED_DOMAINS.map((domain) => `site:${domain}`).join(' OR ');
-  const response = await axios.post<{ organic?: SearchResult[] }>(
-    'https://google.serper.dev/search',
-    { q: `${query} suplementos evidências (${siteQuery})`, num: 10 },
-    { timeout: 10_000, headers: { 'X-API-KEY': apiKey, 'Content-Type': 'application/json' } },
-  );
-  const candidates = (response.data.organic ?? []).flatMap((result) => {
-    if (typeof result.link !== 'string' || typeof result.title !== 'string') return [];
+  const organic = await searchWebOrganic(`${query} suplementos evidências (${siteQuery})`, {
+    limit: 10,
+  });
+  const candidates = organic.flatMap((result) => {
     try {
       const url = new URL(result.link);
       const domain = trustedResearchDomain(url.hostname);
@@ -232,7 +228,7 @@ export async function researchGeneralQuestion(
   options: { includeSources?: boolean } = {},
 ): Promise<string | null> {
   const openaiKey = process.env.OPENAI_API_KEY?.trim();
-  if (!openaiKey || !process.env.SERPER_API_KEY?.trim()) return null;
+  if (!openaiKey) return null;
   const includeSources = options.includeSources ?? wantsResearchSources(query);
   const key = cacheKey(query);
   const researchQuery = normalizeGeneralResearchQuery(query);
@@ -309,9 +305,8 @@ export async function researchExactProductUsage(
   productName: string,
   options: { includeSources?: boolean } = {},
 ): Promise<string | null> {
-  const serperKey = process.env.SERPER_API_KEY?.trim();
   const openaiKey = process.env.OPENAI_API_KEY?.trim();
-  if (!serperKey || !openaiKey) return null;
+  if (!openaiKey) return null;
   const key = `storefront:consultant:product-usage:v1:${crypto
     .createHash('sha256')
     .update(normalizeSearchText(productName))
@@ -336,19 +331,11 @@ export async function researchExactProductUsage(
 
   try {
     const siteQuery = TRUSTED_RETAIL_DOMAINS.map((domain) => `site:${domain}`).join(' OR ');
-    const response = await axios.post<{ organic?: SearchResult[] }>(
-      'https://google.serper.dev/search',
-      {
-        q: `${productName} modo de uso sugestão de uso consumir (${siteQuery})`,
-        num: 10,
-      },
-      {
-        timeout: 10_000,
-        headers: { 'X-API-KEY': serperKey, 'Content-Type': 'application/json' },
-      },
+    const organic = await searchWebOrganic(
+      `${productName} modo de uso sugestão de uso consumir (${siteQuery})`,
+      { limit: 10 },
     );
-    const candidates = (response.data.organic ?? []).flatMap((result) => {
-      if (typeof result.link !== 'string' || typeof result.title !== 'string') return [];
+    const candidates = organic.flatMap((result) => {
       try {
         const url = new URL(result.link);
         const domain = trustedRetailDomain(url.hostname);
@@ -437,9 +424,8 @@ export async function researchExactProductUsage(
 export async function researchExactProductProfile(
   productName: string,
 ): Promise<ResearchedProductProfile | null> {
-  const serperKey = process.env.SERPER_API_KEY?.trim();
   const openaiKey = process.env.OPENAI_API_KEY?.trim();
-  if (!serperKey || !openaiKey) return null;
+  if (!openaiKey) return null;
   const key = `storefront:consultant:product-profile:v4:${crypto
     .createHash('sha256')
     .update(normalizeSearchText(productName))
@@ -458,19 +444,11 @@ export async function researchExactProductProfile(
 
   try {
     const siteQuery = TRUSTED_RETAIL_DOMAINS.map((domain) => `site:${domain}`).join(' OR ');
-    const response = await axios.post<{ organic?: SearchResult[] }>(
-      'https://google.serper.dev/search',
-      {
-        q: `${productName} tabela nutricional ingredientes alérgenos modo de uso (${siteQuery})`,
-        num: 10,
-      },
-      {
-        timeout: 10_000,
-        headers: { 'X-API-KEY': serperKey, 'Content-Type': 'application/json' },
-      },
+    const organic = await searchWebOrganic(
+      `${productName} tabela nutricional ingredientes alérgenos modo de uso (${siteQuery})`,
+      { limit: 10 },
     );
-    const candidates = (response.data.organic ?? []).flatMap((result) => {
-      if (typeof result.link !== 'string' || typeof result.title !== 'string') return [];
+    const candidates = organic.flatMap((result) => {
       try {
         const url = new URL(result.link);
         const domain = trustedRetailDomain(url.hostname);

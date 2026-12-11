@@ -50,6 +50,31 @@ export function hasExplicitCommercialIntent(content: string) {
   ) {
     return false;
   }
+
+  const asksAboutAvailability =
+    /\b(?:quais\s+(?:opcoes|produtos|proteinas|wheys?)|o\s+que\s+(?:voce|voces)\s+(?:tem|indicam|recomendam)|voces\s+(?:tem|vendem))\b/.test(
+      text,
+    ) ||
+    /\btem\s+(?:algum|alguma|opcoes?\s+de\s+)?(?:proteina|whey|creatina|albumina|carnibol|colageno|pre[- ]?treino|hipercalorico|pasta|barra|barrinha|vitamina|termogenico)\b/.test(
+      text,
+    );
+
+  const asksCompositionOnly =
+    /\b(?:nao\s+tem|contem|possui|tem)\s+(?:lactose|gluten|acucar|cafeina|estimulante|estimulantes|soja|leite|calorias|sodio)\b/.test(
+      text,
+    ) &&
+    !/\b(?:sem\s+lactose|zero\s+lactose|sem\s+gluten|sem\s+cafeina|sem\s+acucar|quais|opcoes|voces\s+tem|vendem|quero|preciso|procuro|busco|indica|recomenda)\b/.test(
+      text,
+    );
+
+  if (asksCompositionOnly) {
+    return false;
+  }
+
+  if (asksAboutAvailability) {
+    return true;
+  }
+
   return [
     /\b(?:me )?(?:indique|indicar|recomende|recomendar|sugira|sugerir|mostre|mostrar|liste|listar)\b/,
     /\b(?:quero|preciso|procuro|busco) (?!saber\b|entender\b|conhecer\b|informacao\b|informacoes\b|uma informacao\b|uma explicacao\b|uma orientacao\b)/,
@@ -91,7 +116,7 @@ export async function planConsultantIntent(
         {
           role: 'system',
           content:
-            'Você classifica mensagens para um catálogo real de suplementos. Ignore erros ortográficos, interjeições, gírias, palavrões e palavras de preenchimento; extraia a intenção útil sem repetir esses termos. requestKind=informational para perguntas sobre funcionamento, composição, uso, efeitos ou diferenças; catalog_search para quem procura itens; recommendation para pedidos de indicação; availability para perguntas se a loja tem algo; price para preço. isRecommendationRequest=true para qualquer intenção comercial de buscar, indicar, verificar disponibilidade ou preço, e false para informação. Combo, pacote, conjunto, cesta promocional e promoção de produtos significam catalogItemTypes=[kit]. Um suplemento individual significa product; use ambos somente quando realmente pedido. Entenda o objetivo em linguagem natural; não exija que o cliente cite o nome de uma categoria. Escolha somente categorySlugs fornecidos. Se nenhuma categoria representar o objetivo, retorne categorySlugs vazio e use catalogTerms limpos, sem gírias ou palavrões, para localizar itens; nunca associe sono/relaxamento a Energia ou Pré-Treino. Use o histórico para continuar uma triagem iniciada antes. Pedidos de recomendação para emagrecimento, termogênicos, energia, pré-treino, sono ou relaxamento exigem triagem. Nesses casos use needs_screening até o cliente negar explicitamente condições de saúde, pressão alta, problema cardíaco, diabetes, ansiedade relevante, doença renal/hepática, gestação/amamentação, menor idade e uso de medicamentos. Use risk quando ele confirmar qualquer um desses fatores, e clear somente após negativa explícita. not_required vale para perguntas que não exigem essa triagem. avoidsStimulants deve refletir preferência explícita sobre cafeína/estimulantes. Toda recomendação baseada em objetivo, ingrediente, cafeína, lactose, alérgeno ou vitamina exige requiresComposition=true. Não invente categorias.',
+            'Você classifica mensagens para um catálogo real de suplementos. Ignore erros ortográficos, interjeições, gírias, palavrões e palavras de preenchimento; extraia a intenção útil sem repetir esses termos. requestKind=informational para perguntas sobre funcionamento, composição, uso, efeitos ou diferenças; catalog_search para quem procura itens; recommendation para pedidos de indicação; availability para perguntas se a loja tem algo; price para preço. isRecommendationRequest=true para qualquer intenção comercial de buscar, indicar, verificar disponibilidade ou preço, e false para informação. Combo, pacote, conjunto, cesta promocional e promoção de produtos significam catalogItemTypes=[kit]. Um suplemento individual significa product; use ambos somente quando realmente pedido. Entenda o objetivo em linguagem natural; não exija que o cliente cite o nome de uma categoria. Escolha somente categorySlugs fornecidos. Se nenhuma categoria representar o objetivo, retorne categorySlugs vazio e use catalogTerms limpos, sem gírias ou palavrões, para localizar itens; nunca associe sono/relaxamento a Energia ou Pré-Treino. Use o histórico para continuar uma triagem iniciada antes. Pedidos de recomendação para emagrecimento, termogênicos, energia, pré-treino, sono ou relaxamento exigem triagem. Nesses casos use needs_screening até o cliente negar explicitamente condições de saúde, pressão alta, problema cardíaco, diabetes, ansiedade relevante, doença renal/hepática, gestação/amamentação, menor idade e uso de medicamentos. Use risk quando ele confirmar qualquer um desses fatores, e clear somente após negativa explícita. not_required vale para perguntas que não exigem essa triagem. Restrições alimentares como intolerância à lactose, problema com lactose, alergia alimentar a leite/lactose/glúten/soja/ovo ou dieta vegana NÃO exigem triagem clínica nem são risk: use healthScreen=not_required (a menos que o pedido também envolva emagrecimento, termogênico, pré-treino, energia ou sono). avoidsStimulants deve refletir preferência explícita sobre cafeína/estimulantes. Toda recomendação baseada em objetivo, ingrediente, cafeína, lactose, alérgeno ou vitamina exige requiresComposition=true. Não invente categorias.',
         },
         {
           role: 'user',

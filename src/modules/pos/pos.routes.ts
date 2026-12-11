@@ -8,6 +8,7 @@ import {
   closeSessionSchema,
   createSaleSchema,
   openSessionSchema,
+  printSessionSchema,
   sessionIdParamSchema,
   sessionsQuerySchema,
 } from './pos.schemas.js';
@@ -82,6 +83,18 @@ export async function posRoutes(app: FastifyInstance) {
       },
     },
     controller.close.bind(controller),
+  );
+  routes.post(
+    '/session/:id/print',
+    {
+      schema: {
+        tags: ['PDV'],
+        security: [{ bearerAuth: [] }],
+        params: sessionIdParamSchema,
+        body: printSessionSchema,
+      },
+    },
+    controller.printSession.bind(controller),
   );
   routes.post(
     '/sales',

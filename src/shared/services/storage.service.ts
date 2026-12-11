@@ -16,24 +16,23 @@ export class StorageService {
     const fileBuffer = await file.toBuffer();
     const fileHash = crypto.randomBytes(8).toString('hex');
     const originalExtension = file.mimetype.split('/')[1];
-    
+
     let finalBuffer = fileBuffer;
     let fileName = `${folder}/${fileHash}-${Date.now()}.${originalExtension}`;
     let contentType = file.mimetype;
 
     // ⚡ Otimização de Imagens (Opcional - Apenas se for imagem)
     if (file.mimetype.startsWith('image/') && !file.mimetype.includes('gif')) {
-      
       // 👇 Verifica se é PNG para manter a transparência, senão vira JPG
       const isPng = file.mimetype === 'image/png';
       const finalExt = isPng ? 'png' : 'jpg';
       contentType = isPng ? 'image/png' : 'image/jpeg';
 
       finalBuffer = await sharp(fileBuffer)
-        .resize({ width: 1000, withoutEnlargement: true })
+        .resize({ width: 1000, height: 1000, fit: 'inside', withoutEnlargement: true })
         .toFormat(isPng ? 'png' : 'jpeg', { quality: 80 })
         .toBuffer();
-      
+
       fileName = `${folder}/${fileHash}-${Date.now()}.${finalExt}`;
     }
 
@@ -44,13 +43,13 @@ export class StorageService {
         Key: fileName,
         Body: finalBuffer,
         ContentType: contentType, // Usa o formato certinho pro WhatsApp ler
-        CacheControl: 'public, max-age=31536000, immutable'
-      })
+        CacheControl: 'public, max-age=31536000, immutable',
+      }),
     );
 
     return {
       url: `${this.publicUrl}/${fileName}`, // Certifique-se que this.publicUrl está acessível
-      key: fileName
+      key: fileName,
     };
   }
 
@@ -58,8 +57,8 @@ export class StorageService {
     await r2Client.send(
       new DeleteObjectCommand({
         Bucket: this.bucketName,
-        Key: key
-      })
+        Key: key,
+      }),
     );
   }
 }

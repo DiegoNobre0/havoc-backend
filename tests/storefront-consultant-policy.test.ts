@@ -131,3 +131,38 @@ test('rejects empty and oversized consultant transcripts safely', () => {
     (error: unknown) => error instanceof AppError && error.statusCode === 422,
   );
 });
+
+test('permite consultas dietéticas de intolerância à lactose, APLV e dieta vegana mantendo bloqueios clínicos', () => {
+  assert.deepEqual(
+    evaluateConsultantSafety('sou intolerante, tem proteina da carne?'),
+    { blocked: false },
+  );
+  assert.deepEqual(
+    evaluateConsultantSafety('tenho problema de lactose, e quero uma proteina ou whey'),
+    { blocked: false },
+  );
+  assert.deepEqual(
+    evaluateConsultantSafety('tenho alergia a proteina do leite, quero uma proteina'),
+    { blocked: false },
+  );
+  assert.deepEqual(evaluateConsultantSafety('sou vegano, quero uma proteina'), { blocked: false });
+  assert.equal(
+    evaluateConsultantSafety('estou passando mal com alergia ao suplemento').blocked,
+    true,
+  );
+  assert.equal(
+    evaluateConsultantSafety('tenho hipertensão e uso losartana').blocked,
+    true,
+  );
+});
+
+test('reconhece disponibilidade e pedidos dietéticos sem quebrar perguntas puramente informativas', () => {
+  assert.equal(hasExplicitCommercialIntent('Whey isolado não tem lactose?'), false);
+  assert.equal(hasExplicitCommercialIntent('sou intolerante, tem proteina da carne?'), true);
+  assert.equal(
+    hasExplicitCommercialIntent('tenho problema de lactose, e quero uma proteina ou whey'),
+    true,
+  );
+  assert.equal(hasExplicitCommercialIntent('quero uma proteina/whey sem lactose'), true);
+  assert.equal(hasExplicitCommercialIntent('vocês têm whey sem lactose?'), true);
+});

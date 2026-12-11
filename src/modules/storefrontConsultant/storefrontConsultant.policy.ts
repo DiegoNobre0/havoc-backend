@@ -32,14 +32,21 @@ const diseaseTerms = [
   'cancer',
   'epilepsia',
 ];
-const reactionTerms = [
-  'alergia',
-  'alergico',
+const severeReactionTerms = [
   'reacao adversa',
   'efeito colateral',
   'palpitacao',
   'passando mal',
+  'passei mal',
+  'falta de ar',
+  'taquicardia',
+  'dor no peito',
+  'desmaio',
+  'vomito',
 ];
+const allergyTerms = ['alergia', 'alergico', 'alergica'];
+const dietaryAllergyPattern =
+  /\b(?:alergi[ao]|alergic[oa]s?)\b.{0,35}\b(?:lactose|leite|proteina do leite|aplv|gluten|soja|ovo|ovos|amendoim|castanha|laticinios?)\b/;
 
 export type SafetyDecision = { blocked: false } | { blocked: true; content: string };
 
@@ -96,7 +103,14 @@ export function evaluateConsultantSafety(content: string): SafetyDecision {
     };
   }
 
-  if ((includesAny(text, diseaseTerms) && !deniesCondition) || includesAny(text, reactionTerms)) {
+  const hasSevereReaction = includesAny(text, severeReactionTerms);
+  const hasNonDietaryAllergy = includesAny(text, allergyTerms) && !dietaryAllergyPattern.test(text);
+
+  if (
+    (includesAny(text, diseaseTerms) && !deniesCondition) ||
+    hasSevereReaction ||
+    hasNonDietaryAllergy
+  ) {
     return {
       blocked: true,
       content:

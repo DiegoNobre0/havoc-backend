@@ -11,6 +11,7 @@ import {
   ensureBrandInProductName,
   extractSizeAndFlavorFromName,
   isNonSupplementItem,
+  normalizeProteinCategories,
   productImportFamilyKey,
 } from '../src/modules/catalog/products/product-import.utils.js';
 
@@ -309,5 +310,103 @@ test('extractSizeAndFlavorFromName extracts apparel/shoe sizes with null flavor 
       sizeLabel: '39',
       flavor: null,
     },
+  );
+});
+
+test('normalizeProteinCategories separates Albumina, Beef Protein, Vegan Protein and Whey subtypes cleanly', () => {
+  assert.deepEqual(
+    normalizeProteinCategories({
+      name: 'ALBUMINA 1KG baunilha NATUROVOS REFIL',
+      categories: ['Whey Protein'],
+    }),
+    ['Albumina / Proteína do Ovo'],
+  );
+
+  assert.deepEqual(
+    normalizeProteinCategories({
+      name: 'beef protein crush unde 900g limonada suiça UNDER LABZ',
+      categories: ['Whey Protein'],
+    }),
+    ['Proteína da Carne'],
+  );
+
+  assert.deepEqual(
+    normalizeProteinCategories({
+      name: 'CARNIBOL 900G chocolate DARKNESS POTE',
+      categories: ['Proteína de Carne'],
+    }),
+    ['Proteína da Carne'],
+  );
+
+  assert.deepEqual(
+    normalizeProteinCategories({
+      name: 'ISOFORT PLANT 450G CACAU VITAFOR POTE',
+      categories: ['Suplementos'],
+    }),
+    ['Proteína Vegana'],
+  );
+
+  assert.deepEqual(
+    normalizeProteinCategories({
+      name: 'ISO HYDRO WHEY CRUSH 900G CHOCOBEAR UNDER LABZ',
+      categories: ['Whey Protein', 'Whey Isolado'],
+    }),
+    ['Whey Hidrolisado', 'Whey Isolado', 'Whey Protein'],
+  );
+
+  assert.deepEqual(
+    normalizeProteinCategories({
+      name: 'ISOLATE PRIME WHEY 900G MORANGO BODYACTION POTE',
+      categories: ['Whey Protein', 'Whey Isolado'],
+    }),
+    ['Whey Hidrolisado', 'Whey Isolado', 'Whey Sem Lactose', 'Whey Protein'],
+  );
+
+  assert.deepEqual(
+    normalizeProteinCategories({
+      name: 'TASTY WHEY ORIGINAL 900G ADAPTOGEN POTE',
+      categories: ['Whey Protein', 'Whey Isolado'],
+    }),
+    ['Whey 3W / Blend', 'Whey Protein'],
+  );
+
+  assert.deepEqual(
+    normalizeProteinCategories({
+      name: '100% WHEY POTE 900G PISTACHE COM CHOCOLATE BRANCO MAX TITANIUM',
+      categories: ['Whey Protein', 'Whey Isolado'],
+    }),
+    ['Whey Concentrado', 'Whey Protein'],
+  );
+
+  assert.deepEqual(
+    normalizeProteinCategories({
+      name: 'MASS TITANIUM 17500 SEM LACTOSE SABOR CHOCOLATE 2,4 Kg REFIL',
+      categories: ['Hipercalóricos'],
+    }),
+    ['Hipercalórico'],
+  );
+
+  assert.deepEqual(
+    normalizeProteinCategories({
+      name: '3WHEY FORT 900G COOKIES E CREAM VITAFOR POTE',
+      categories: ['Whey Protein', 'Whey Blend'],
+    }),
+    ['Whey 3W / Blend', 'Whey Protein'],
+  );
+
+  assert.deepEqual(
+    normalizeProteinCategories({
+      name: 'W100 COOKIES E CREAM 900GR NUTRATA REFIL',
+      categories: ['Whey Protein', 'Whey Concentrado'],
+    }),
+    ['Whey Concentrado', 'Whey Protein'],
+  );
+
+  assert.deepEqual(
+    normalizeProteinCategories({
+      name: 'CREATINA UEVO 300G REFIL',
+      categories: ['Creatina'],
+    }),
+    ['Creatina'],
   );
 });

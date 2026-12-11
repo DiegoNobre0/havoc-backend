@@ -31,6 +31,10 @@ export const closeSessionSchema = z.object({
   notes: z.string().trim().max(1000).optional(),
 });
 
+export const printSessionSchema = z.object({
+  kind: z.enum(['opening', 'closing']),
+});
+
 const saleItemSchema = z.object({
   type: z.enum(['product', 'kit']),
   id: z.string().uuid(),
@@ -85,4 +89,5 @@ export const createSaleSchema = z
 export type OpenSessionBody = z.infer<typeof openSessionSchema>;
 export type CashMovementBody = z.infer<typeof cashMovementSchema>;
 export type CloseSessionBody = z.infer<typeof closeSessionSchema>;
+export type PrintSessionBody = z.infer<typeof printSessionSchema>;
 export type CreateSaleBody = z.infer<typeof createSaleSchema>;

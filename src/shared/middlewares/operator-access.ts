@@ -11,6 +11,7 @@ const operatorRoutes = new Set([
   'POST /pos/session/:id/supply',
   'POST /pos/session/:id/withdrawal',
   'POST /pos/session/:id/close',
+  'POST /pos/session/:id/print',
   'POST /pos/sales',
   'GET /orders',
   'GET /orders/:id',

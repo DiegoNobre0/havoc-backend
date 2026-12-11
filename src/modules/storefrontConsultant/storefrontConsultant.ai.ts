@@ -61,6 +61,7 @@ export async function generateConsultantAnswer(
   candidates: ConsultantCandidate[],
   history: ConsultantHistoryMessage[],
   researchedProfiles: ReadonlyMap<string, ResearchedProductProfile> = new Map(),
+  dietary?: { avoidsLactose: boolean; avoidsMilkProtein: boolean; prefersVegan: boolean },
 ): Promise<GeneratedAnswer> {
   const apiKey = process.env.OPENAI_API_KEY?.trim();
   if (!apiKey || candidates.length === 0) return fallback(candidates);
@@ -74,7 +75,7 @@ export async function generateConsultantAnswer(
         {
           role: 'system',
           content:
-            'Você é o vendedor especialista da Havoc Suplementos em pt-BR: prestativo, claro e consultivo. Tire dúvidas reais sobre suplementos (ex.: diferenças entre Whey Concentrado e Isolado, Creatina, Pré-treino, custo-benefício, ganho de massa, definição ou energia) e explique brevemente por que cada opção indicada faz sentido para o cliente, destacando quando for um dos mais vendidos da loja (isBestSeller: true). Responda em texto puro (sem Markdown, asteriscos ou listas com hífen) com 2 a 4 frases diretas. Não faça diagnóstico médico, promessa de cura, prescrição clínica ou afirmações sobre interação medicamentosa. Dados específicos de tabela nutricional ou ingredientes só podem ser citados se constarem em labelFacts ou researchedProfile. Escolha até 3 itens disponíveis entre os candidatos reais fornecidos.',
+            'Você é o vendedor especialista da Havoc Suplementos em pt-BR: prestativo, claro e consultivo. Tire dúvidas reais sobre suplementos (ex.: diferenças entre Whey Concentrado e Isolado, Whey Sem Lactose, Proteína da Carne, Albumina, Proteína Vegana, Creatina, Pré-treino, custo-benefício, ganho de massa, definição ou energia) e explique brevemente por que cada opção indicada faz sentido para o cliente, destacando quando for um dos mais vendidos da loja (isBestSeller: true). Quando houver restrições alimentares (intolerância à lactose, alergia à proteína do leite ou dieta vegana), explique claramente quais opções seguras estão disponíveis (ex.: Whey Sem Lactose vs Proteína da Carne / Albumina / Vegana) e recomende conferir o campo de alergênicos na página do produto. Responda em texto puro (sem Markdown, asteriscos ou listas com hífen) com 2 a 4 frases diretas. Não faça diagnóstico médico, promessa de cura, prescrição clínica ou afirmações sobre interação medicamentosa. Dados específicos de tabela nutricional ou ingredientes só podem ser citados se constarem em labelFacts ou researchedProfile. Escolha até 3 itens disponíveis entre os candidatos reais fornecidos.',
         },
         ...history.slice(-8).map((message) => ({
           role: message.role === 'USER' ? ('user' as const) : ('assistant' as const),
@@ -84,6 +85,10 @@ export async function generateConsultantAnswer(
           role: 'user',
           content: JSON.stringify({
             pedido: content,
+            ...(dietary &&
+            (dietary.avoidsLactose || dietary.avoidsMilkProtein || dietary.prefersVegan)
+              ? { restricoesAlimentares: dietary }
+              : {}),
             candidatos: candidates.map((candidate) => ({
               type: candidate.type,
               id: candidate.id,

@@ -9,6 +9,10 @@ import {
   toMoneyCents,
   validateAndTotalPayments,
 } from '../src/modules/pos/pos.utils.js';
+import {
+  buildCashClosingPrintPayload,
+  buildCashOpeningPrintPayload,
+} from '../src/modules/pos/cash-session-print.utils.js';
 
 test('converts money and formats cents without floating point arithmetic', () => {
   assert.equal(toMoneyCents(10.25), 1025);
@@ -124,4 +128,128 @@ test('builds payment conference and flags discrepancies across payment methods',
   assert.equal(missingCash.hasDiscrepancy, true);
   assert.equal(missingCash.cash.difference, -20);
   assert.equal(missingCash.totalDifference, -20);
+});
+
+test('builds complete opening and closing cash print payloads', () => {
+  const opening = buildCashOpeningPrintPayload({
+    id: 'a1b2c3d4-0000-0000-0000-000000000000',
+    openedAt: '2026-12-10T12:00:00Z',
+    openingBalance: 150,
+    notes: 'Fundo de troco inicial',
+    openedBy: { name: 'Havoc Atendente' },
+  });
+  assert.equal(opening.tipo, 'ABERTURA_CAIXA');
+  assert.equal(opening.codigoSessao, 'A1B2C3D4');
+  assert.equal(opening.saldoInicial, 150);
+  assert.equal(opening.operador, 'Havoc Atendente');
+
+  const closing = buildCashClosingPrintPayload({
+    session: {
+      id: 'a1b2c3d4-0000-0000-0000-000000000000',
+      openedAt: '2026-12-10T12:00:00Z',
+      closedAt: '2026-12-10T21:00:00Z',
+      openingBalance: 150,
+      expectedBalance: 300,
+      countedBalance: 295,
+      difference: -5,
+      countedBreakdown: { '100': 2, '50': 1, '20': 2, '5': 1 },
+      paymentConference: {
+        cash: { expected: 300, counted: 295, difference: -5 },
+        pix: { expected: 120, counted: 120, difference: 0 },
+        debit: { expected: 80, counted: 80, difference: 0 },
+        credit: { expected: 200, counted: 200, difference: 0 },
+        totalExpected: 700,
+        totalCounted: 695,
+        totalDifference: -5,
+        hasDiscrepancy: true,
+        blindClose: false,
+      },
+      notes: 'Faltou R$ 5 no troco',
+      openedBy: { name: 'Havoc Atendente' },
+      closedBy: { name: 'Havoc Administrador' },
+    },
+    orders: [
+      {
+        status: 'CONFIRMED',
+        subtotal: 590,
+        shippingCost: 15,
+        discount: 5,
+        total: 600,
+        paymentFeeTotal: 10,
+        netTotal: 590,
+        itemsCount: 4,
+        posPayments: [
+          { method: 'CASH', amount: 200 },
+          { method: 'PIX', amount: 120 },
+          { method: 'DEBIT_CARD', amount: 80 },
+          { method: 'CREDIT_CARD', amount: 200 },
+        ],
+      },
+      {
+        status: 'CANCELLED',
+        subtotal: 50,
+        shippingCost: 0,
+        discount: 0,
+        total: 50,
+        paymentFeeTotal: 0,
+        netTotal: 50,
+        itemsCount: 1,
+        posPayments: [{ method: 'PIX', amount: 50 }],
+      },
+    ],
+    movements: [
+      {
+        type: 'SUPPLY',
+        amount: 50,
+        description: 'Troco adicional',
+        createdAt: '2026-12-10T14:00:00Z',
+        userName: 'Havoc Administrador',
+      },
+      {
+        type: 'WITHDRAWAL',
+        amount: 100,
+        description: 'Pagamento motoboy',
+        createdAt: '2026-12-10T16:00:00Z',
+        userName: 'Havoc Atendente',
+      },
+      {
+        type: 'CASH_SALE',
+        amount: 200,
+        amountTendered: 220,
+        changeAmount: 20,
+        createdAt: '2026-12-10T15:00:00Z',
+        userName: 'Havoc Atendente',
+      },
+    ],
+    hideExpected: false,
+  });
+
+  assert.equal(closing.tipo, 'FECHAMENTO_CAIXA');
+  assert.equal(closing.resumoVendas.quantidadeVendas, 1);
+  assert.equal(closing.resumoVendas.vendasCanceladas, 1);
+  assert.equal(closing.resumoVendas.trocoTotalDinheiro, 20);
+  assert.equal(closing.movimentacoes.suprimentosTotal, 50);
+  assert.equal(closing.movimentacoes.sangriasTotal, 100);
+  assert.equal(closing.conferencia.totalDiferenca, -5);
+  assert.equal(closing.cedulas.length, 4);
+
+  const blindClosing = buildCashClosingPrintPayload({
+    session: {
+      id: 'a1b2c3d4-0000-0000-0000-000000000000',
+      openedAt: '2026-12-10T12:00:00Z',
+      closedAt: '2026-12-10T21:00:00Z',
+      openingBalance: 150,
+      expectedBalance: 300,
+      countedBalance: 295,
+      difference: -5,
+      openedBy: { name: 'Havoc Atendente' },
+    },
+    orders: [],
+    movements: [],
+    hideExpected: true,
+  });
+  assert.equal(blindClosing.blindClose, true);
+  assert.equal(blindClosing.conferencia.dinheiro.esperado, null);
+  assert.equal(blindClosing.conferencia.dinheiro.diferenca, null);
+  assert.equal(blindClosing.conferencia.dinheiro.contado, 295);
 });
