@@ -541,3 +541,32 @@ export function normalizeProteinCategories(params: {
 
   return [...new Set([...subtypes, 'Whey Protein', ...nonWheyOthers])];
 }
+
+export type ExistingImportUpdateInput = {
+  existingStock: number;
+  existingIsActive: boolean;
+  controlsBatch: boolean;
+  incomingStock: number;
+  incomingPrice: number;
+  incomingCost?: number | undefined;
+};
+
+/**
+ * Monta o payload mínimo de atualização para produtos já existentes na reimportação CLIPP/PDF:
+ * atualiza apenas estoque, preço, custo e status ativo, preservando nome, marca, categorias, foto, ficha e fiscal.
+ */
+export function buildExistingProductImportUpdateData(input: ExistingImportUpdateInput) {
+  const canReconcileStock = !input.controlsBatch;
+  const stockChanged = canReconcileStock && input.existingStock !== input.incomingStock;
+  return {
+    canReconcileStock,
+    stockChanged,
+    data: {
+      price: input.incomingPrice,
+      ...(input.incomingCost !== undefined ? { cost_price: input.incomingCost } : {}),
+      ...(canReconcileStock ? { stock: input.incomingStock } : {}),
+      isActive: canReconcileStock ? input.incomingStock > 0 : input.existingIsActive,
+      deletedAt: null as null,
+    },
+  };
+}

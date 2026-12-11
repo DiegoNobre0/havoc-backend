@@ -7,6 +7,7 @@ import {
   parseClippInventoryText,
 } from '../src/modules/catalog/products/product-import.parser.js';
 import {
+  buildExistingProductImportUpdateData,
   canonicalizeBrand,
   ensureBrandInProductName,
   extractSizeAndFlavorFromName,
@@ -409,4 +410,44 @@ test('normalizeProteinCategories separates Albumina, Beef Protein, Vegan Protein
     }),
     ['Creatina'],
   );
+});
+
+test('buildExistingProductImportUpdateData atualiza apenas estoque, preço, custo e status sem sobrescrever catálogo', () => {
+  const updated = buildExistingProductImportUpdateData({
+    existingStock: 3,
+    existingIsActive: true,
+    controlsBatch: false,
+    incomingStock: 10,
+    incomingPrice: 179.9,
+    incomingCost: 95.5,
+  });
+
+  assert.equal(updated.canReconcileStock, true);
+  assert.equal(updated.stockChanged, true);
+  assert.deepEqual(updated.data, {
+    price: 179.9,
+    cost_price: 95.5,
+    stock: 10,
+    isActive: true,
+    deletedAt: null,
+  });
+  assert.equal('name' in updated.data, false);
+  assert.equal('categories' in updated.data, false);
+  assert.equal('ncm' in updated.data, false);
+
+  const batchControlled = buildExistingProductImportUpdateData({
+    existingStock: 5,
+    existingIsActive: true,
+    controlsBatch: true,
+    incomingStock: 0,
+    incomingPrice: 199.9,
+  });
+
+  assert.equal(batchControlled.canReconcileStock, false);
+  assert.equal(batchControlled.stockChanged, false);
+  assert.deepEqual(batchControlled.data, {
+    price: 199.9,
+    isActive: true,
+    deletedAt: null,
+  });
 });

@@ -12,7 +12,11 @@ import {
   parseClippInventoryText,
 } from './product-import.parser.js';
 import { enrichImportedProducts } from './product-import.enrichment.js';
-import { ensureBrandInProductName, normalizeProteinCategories } from './product-import.utils.js';
+import {
+  buildExistingProductImportUpdateData,
+  ensureBrandInProductName,
+  normalizeProteinCategories,
+} from './product-import.utils.js';
 import { inferSimplesNacionalFiscal } from './product-barcode-lookup.service.js';
 import { productIdentityHash } from '../productFacts/product-facts.identity.js';
 import { enqueueProductLabelSync } from '../../../shared/worker/product-label.queue.js';
@@ -766,12 +770,74 @@ export class ProductService {
     const categories = await prisma.category.findMany({
       select: { id: true, name: true, slug: true, deletedAt: true },
     });
-    const enrichmentBySku = options?.skipAiEnrichment
-      ? new Map()
-      : await enrichImportedProducts(
-          parsedInventory.items.map(({ sku, name }) => ({ sku, name })),
-          categories.filter(({ deletedAt }) => deletedAt === null).map(({ name }) => name),
-        );
+
+    // Pré-identifica quais itens já existem por Código de Barras -> SKU -> Slug para evitar gasto de IA nos itens cadastrados.
+    const candidateBarcodes = [
+      ...new Set(
+        parsedInventory.items
+          .map((item) => item.barcode?.trim())
+          .filter((code): code is string => Boolean(code && gtinType(code))),
+      ),
+    ];
+    const candidateSkus = [
+      ...new Set(
+        parsedInventory.items
+          .map((item) => item.sku?.trim())
+          .filter((sku): sku is string => Boolean(sku)),
+      ),
+    ];
+    const candidateSlugs = [
+      ...new Set(
+        parsedInventory.items.map((item) =>
+          catalogSlug(formatImportedProductNameAndPackaging(item.name).name),
+        ),
+      ),
+    ];
+
+    const [knownBarcodes, knownProducts] = await Promise.all([
+      candidateBarcodes.length > 0
+        ? prisma.productBarcode.findMany({
+            where: { code: { in: candidateBarcodes } },
+            select: { code: true },
+          })
+        : Promise.resolve([]),
+      candidateSkus.length > 0 || candidateSlugs.length > 0
+        ? prisma.product.findMany({
+            where: {
+              OR: [
+                ...(candidateSkus.length > 0 ? [{ sku: { in: candidateSkus } }] : []),
+                ...(candidateSlugs.length > 0
+                  ? [{ slug: { in: candidateSlugs }, deletedAt: null }]
+                  : []),
+              ],
+            },
+            select: { sku: true, slug: true, deletedAt: true },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    const knownBarcodeSet = new Set(knownBarcodes.map((b) => b.code));
+    const knownSkuSet = new Set(knownProducts.map((p) => p.sku));
+    const knownSlugSet = new Set(
+      knownProducts.filter((p) => p.deletedAt === null).map((p) => p.slug),
+    );
+
+    const newItemsForAi = parsedInventory.items.filter((extracted) => {
+      const code = extracted.barcode?.trim();
+      if (code && knownBarcodeSet.has(code)) return false;
+      if (extracted.sku && knownSkuSet.has(extracted.sku.trim())) return false;
+      const pkgSlug = catalogSlug(formatImportedProductNameAndPackaging(extracted.name).name);
+      if (knownSlugSet.has(pkgSlug)) return false;
+      return true;
+    });
+
+    const enrichmentBySku =
+      options?.skipAiEnrichment || newItemsForAi.length === 0
+        ? new Map()
+        : await enrichImportedProducts(
+            newItemsForAi.map(({ sku, name }) => ({ sku, name })),
+            categories.filter(({ deletedAt }) => deletedAt === null).map(({ name }) => name),
+          );
     const categoriesByName = new Map<string, (typeof categories)[number]>();
     for (const category of categories) {
       const key = normalizedCatalogName(category.name);
@@ -861,48 +927,37 @@ export class ProductService {
           : null;
 
       try {
+        const packagedSlug = catalogSlug(packagedName);
         const slug = catalogSlug(formattedName);
-        const categoryConnectIds: { id: string }[] = [];
 
-        for (const catName of item.categories) {
-          const key = normalizedCatalogName(catName);
-          if (!key || key === 'null' || key === 'undefined') continue;
-          let category = categoriesByName.get(key);
-          if (category?.deletedAt) {
-            category = await prisma.category.update({
-              where: { id: category.id },
-              data: { deletedAt: null, isActive: true },
-              select: { id: true, name: true, slug: true, deletedAt: true },
-            });
-            categoriesByName.set(key, category);
-          }
-          if (!category) {
-            const baseSlug = catalogSlug(catName);
-            let categorySlug = baseSlug;
-            let suffix = 2;
-            while (categories.some((existing) => existing.slug === categorySlug)) {
-              categorySlug = `${baseSlug}-${suffix++}`;
-            }
-            category = await prisma.category.create({
-              data: { name: catName.trim(), slug: categorySlug, isActive: true },
-              select: { id: true, name: true, slug: true, deletedAt: true },
-            });
-            categories.push(category);
-            categoriesByName.set(key, category);
-          }
-          categoryConnectIds.push({ id: category.id });
-        }
-
-        const existingBySku = await prisma.product.findUnique({
-          where: { sku: item.sku },
-          include: { labelFacts: true, barcodes: { select: { code: true } } },
-        });
+        // Casamento prioritário: 1º Código de Barras -> 2º SKU -> 3º Slug/Nome
+        const existingByBarcode = validBarcode
+          ? await prisma.productBarcode.findUnique({
+              where: { code: validBarcode.code },
+              include: {
+                product: {
+                  include: { labelFacts: true, barcodes: { select: { code: true } } },
+                },
+              },
+            })
+          : null;
+        const existingBySku = !existingByBarcode?.product
+          ? await prisma.product.findUnique({
+              where: { sku: item.sku },
+              include: { labelFacts: true, barcodes: { select: { code: true } } },
+            })
+          : null;
         const existingProduct =
+          existingByBarcode?.product ??
           existingBySku ??
           (await prisma.product.findFirst({
             where: {
               deletedAt: null,
-              OR: [{ slug }, { name: { equals: formattedName, mode: 'insensitive' } }],
+              OR: [
+                { slug: { in: [...new Set([slug, packagedSlug])] } },
+                { name: { equals: formattedName, mode: 'insensitive' } },
+                { name: { equals: packagedName, mode: 'insensitive' } },
+              ],
             },
             include: { labelFacts: true, barcodes: { select: { code: true } } },
           }));
@@ -911,8 +966,15 @@ export class ProductService {
         if (existingProduct) {
           const needsLabelSync =
             !existingProduct.labelFacts || existingProduct.labelFacts.status === 'PENDING';
+          const existingUpdate = buildExistingProductImportUpdateData({
+            existingStock: existingProduct.stock,
+            existingIsActive: existingProduct.isActive,
+            controlsBatch: existingProduct.controlsBatch,
+            incomingStock: item.stock,
+            incomingPrice: item.price,
+            incomingCost: item.cost,
+          });
           await prisma.$transaction(async (tx) => {
-            const canReconcileStock = !existingProduct.controlsBatch;
             const barcodeTaken = validBarcode
               ? await tx.productBarcode.findUnique({
                   where: { code: validBarcode.code },
@@ -922,18 +984,7 @@ export class ProductService {
             await tx.product.update({
               where: { id: existingProduct.id },
               data: {
-                sku: item.sku,
-                name: formattedName,
-                ...(formattedBrand ? { brand: formattedBrand } : {}),
-                ...(canReconcileStock && { stock: item.stock }),
-                isActive: canReconcileStock ? isProductActive : existingProduct.isActive,
-                deletedAt: null,
-                price: item.price,
-                ...fiscalDbFields,
-                ...fiscalClassification,
-                ...(item.description !== undefined && { description: item.description }),
-                ...(item.cost !== undefined && { cost_price: item.cost }),
-                ...(categoryConnectIds.length > 0 && { categories: { set: categoryConnectIds } }),
+                ...existingUpdate.data,
                 ...(validBarcode &&
                   !barcodeTaken && {
                     barcodes: {
@@ -948,14 +999,14 @@ export class ProductService {
                   labelFacts: {
                     create: {
                       status: 'PENDING',
-                      identityHash: productIdentityHash(formattedName),
+                      identityHash: productIdentityHash(existingProduct.name),
                     },
                   },
                 }),
                 updatedAt: new Date(),
               },
             });
-            if (canReconcileStock && existingProduct.stock !== item.stock) {
+            if (existingUpdate.stockChanged) {
               await tx.stockMovement.create({
                 data: {
                   productId: existingProduct.id,
@@ -982,15 +1033,45 @@ export class ProductService {
             await imageScraperQueue
               .add('scrape-image', {
                 productId: existingProduct.id,
-                productName: formattedName,
+                productName: existingProduct.name,
                 barcode: validBarcode?.code ?? existingProduct.barcodes[0]?.code ?? null,
               })
               .catch((error) =>
-                console.error(`Erro ao enfileirar imagem de ${formattedName}:`, error),
+                console.error(`Erro ao enfileirar imagem de ${existingProduct.name}:`, error),
               );
           }
           relatorio.atualizados++;
         } else {
+          const categoryConnectIds: { id: string }[] = [];
+
+          for (const catName of item.categories) {
+            const key = normalizedCatalogName(catName);
+            if (!key || key === 'null' || key === 'undefined') continue;
+            let category = categoriesByName.get(key);
+            if (category?.deletedAt) {
+              category = await prisma.category.update({
+                where: { id: category.id },
+                data: { deletedAt: null, isActive: true },
+                select: { id: true, name: true, slug: true, deletedAt: true },
+              });
+              categoriesByName.set(key, category);
+            }
+            if (!category) {
+              const baseSlug = catalogSlug(catName);
+              let categorySlug = baseSlug;
+              let suffix = 2;
+              while (categories.some((existing) => existing.slug === categorySlug)) {
+                categorySlug = `${baseSlug}-${suffix++}`;
+              }
+              category = await prisma.category.create({
+                data: { name: catName.trim(), slug: categorySlug, isActive: true },
+                select: { id: true, name: true, slug: true, deletedAt: true },
+              });
+              categories.push(category);
+              categoriesByName.set(key, category);
+            }
+            categoryConnectIds.push({ id: category.id });
+          }
           const newProduct = await prisma.$transaction(async (tx) => {
             const barcodeTaken = validBarcode
               ? await tx.productBarcode.findUnique({
